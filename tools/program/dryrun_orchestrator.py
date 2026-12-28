@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import numpy as np
 from src.multi_agent.blackboard import Blackboard
 from src.multi_agent.agents.claude_orchestrator_agent import ClaudeOrchestratorAgent
-from src.multi_agent.program import normalize
+from src.multi_agent.program import normalize, expand_counts
 from src.utils.task_note import with_task_note
 
 ap = argparse.ArgumentParser()
@@ -32,7 +32,7 @@ def one(item):
     bb.agent_pose_hab = np.array([float(r["init_x"]), float(r["init_y"]), float(r["init_z"])]); bb.agent_yaw_rad = float(r["init_angle"])
     bb.start_pose_hab = bb.agent_pose_hab.round(3).tolist()
     out = agent.process(bb)
-    cl, probs = normalize(out) if isinstance(out, dict) and "error" not in out else ([], [out.get("error", "?")])
+    cl, probs = normalize(expand_counts(out)) if isinstance(out, dict) and "error" not in out else ([], [out.get("error", "?")])
     return {"split": sp, "row": i, "question": r["msp_question"], "orch": out, "clauses": cl, "problems": probs}
 
 

@@ -121,7 +121,8 @@ class MultiAgentMSPPlanner:
         Anchor 0 is the locked primary anchor; other anchors are matched to grounded objects by label, in order.
         Fronts come from the Spatial Agent (anchor 0: this step's call, after any Orient/axis fix; other objects that a
         clause's frame refers to: one extra Spatial call each)."""
-        from src.multi_agent.program import normalize, evaluate, needs_front
+        from src.multi_agent.program import normalize, evaluate, needs_front, expand_counts
+        orch_out = expand_counts(orch_out)
         clauses, problems = normalize(orch_out)
         info = {"problems": problems, "clauses": clauses, "goal": None}
         if not clauses:
@@ -140,6 +141,15 @@ class MultiAgentMSPPlanner:
         for i in range(1, len(anchors)):
             g = next((g for g in ga if str(g.get("anchor_label", "")).strip().lower() == label(i)
                       and str(g["matched_object_id"]) not in used), None)
+            if g is None and isinstance(anchors[i], dict) and anchors[i].get("copy_of") is not None and anchors[i]["copy_of"] in idmap:
+                # another instance of a plural anchor: the nearest unused scene-graph object with the same name
+                src_id = idmap[anchors[i]["copy_of"]]
+                if src_id in obj_by_id:
+                    ref = np.asarray(obj_by_id[src_id]["position"], float)
+                    cands = [o for o in objects if o["name"] == obj_by_id[src_id]["name"] and o["id"] not in used]
+                    if cands:
+                        o = min(cands, key=lambda c_: float(np.hypot(*(np.asarray(c_["position"], float) - ref)[[0, 2]])))
+                        g = {"matched_object_id": o["id"]}
             if g is not None:
                 idmap[i] = str(g["matched_object_id"]); used.add(idmap[i])
         pos = {i: (np.asarray(anchor_pos, float) if oid == primary_anchor_id else np.asarray(obj_by_id[oid]["position"], float))

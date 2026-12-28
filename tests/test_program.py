@@ -2,7 +2,7 @@
 import math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
-from src.multi_agent.program import normalize, evaluate, needs_front
+from src.multi_agent.program import normalize, evaluate, needs_front, expand_counts
 
 # Scene: anchor at the origin whose front faces +x (world yaw 0). Its own left is then -z (yaw -pi/2), its right +z.
 A = np.array([0.0, 0.0, 0.0])
@@ -96,6 +96,16 @@ def test_needs_front():
         {"type": "dir", "anchor": 0, "relation": "left", "frame": "viewer", "viewpoint": "robot_start"},
         {"type": "dir", "anchor": 0, "relation": "front", "frame": "object", "frame_object": 1}]})
     assert needs_front(cl) == [1]
+
+
+def test_plural_between():
+    for orch in ({"anchors": [{"label": "couch", "count": 2}], "clauses": [{"type": "between", "anchor": 0, "other": []}]},
+                 {"anchors": [{"label": "chair", "count": 2}], "clauses": [{"type": "between", "anchor": 0, "other": [1]}]}):
+        e = expand_counts(orch)
+        cl, probs = normalize(e)
+        assert not probs and cl[0]["other"] == [1] and len(e["anchors"]) == 2, (cl, probs)
+    p, _ = evaluate(cl, {0: np.array([0.0, 0, 0]), 1: np.array([2.0, 0, 0])}, {}, {})
+    assert close(np.array(p), (1, 0, 0), 0.2), p
 
 
 if __name__ == "__main__":

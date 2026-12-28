@@ -53,8 +53,10 @@ comes from in 'phrase'. Do not add constraints the query does not state.
   vert    : the goal is above|below anchor by distance_m.                            {"type":"vert","anchor":0,"relation":"above","distance_m":1.0}
   near    : the goal is near anchor, no direction (distance_m optional).             {"type":"near","anchor":0}
   between : the goal is between anchor and the anchors listed in other.              {"type":"between","anchor":0,"other":[1]}
-  toward  : the goal is on the side of anchor that faces other ("towards the kitchen"). {"type":"toward","anchor":0,"other":1}
-  away    : the goal is on the side of anchor that faces away from other.            {"type":"away","anchor":0,"other":1}
+  toward  : the goal is on the side of anchor that faces other ("towards the kitchen"). {"type":"toward","anchor":0,"other":[1]}
+  away    : the goal is on the side of anchor that faces away from other.            {"type":"away","anchor":0,"other":[1]}
+            (anchor = the object the goal is placed next to; other = the object or room it points toward / away from.)
+Plural anchors ("the two couches") are ONE anchor with count 2; "between the two couches" is {"type":"between","anchor":0}.
 Distances are numbers in metres (convert cm, feet and number words). A metric relation like "1 m to the left of the TV"
 is two clauses: dist (1.0) and dir (left). The first anchor is the one the goal is placed relative to.
 """
@@ -71,9 +73,34 @@ def _num(v) -> Optional[float]:
         return None
 
 
+def expand_counts(orch_out: Dict) -> Dict:
+    """An anchor with count k >= 2 ('the two couches') becomes k anchors with the same label; clauses that refer to it
+    refer to the first copy, and a 'between' on it lists the other copies. Returns a new dict (input unchanged)."""
+    anchors = [dict(a) if isinstance(a, dict) else {"label": str(a)} for a in (orch_out.get("anchors") or [])]
+    clauses = [dict(c) for c in (orch_out.get("clauses") or []) if isinstance(c, dict)]
+    copies = {}
+    for i, a in enumerate(list(anchors)):
+        k = int(_num(a.get("count")) or 1)
+        if k >= 2:
+            copies[i] = []
+            for _ in range(min(k, 6) - 1):
+                anchors.append({**a, "count": 1, "copy_of": i}); copies[i].append(len(anchors) - 1)
+            a["count"] = 1
+    for c in clauses:
+        a = c.get("anchor", 0)
+        a = int(a) if _num(a) is not None else 0
+        if str(c.get("type", "")).lower() == "between" and a in copies:
+            o = c.get("other")
+            o = [i for i in (o if isinstance(o, list) else [o]) if _num(i) is not None and int(i) != a and 0 <= int(i) < len(anchors)]
+            # the model sometimes lists a non-existent index for the second instance: replace with the copies
+            c["other"] = sorted(set(int(i) for i in o if anchors[int(i)].get("label") != anchors[a].get("label")) | set(copies[a]))
+    return {**orch_out, "anchors": anchors, "clauses": clauses}
+
+
 def normalize(orch_out: Dict) -> Tuple[List[Dict], List[str]]:
     """Clean the Orchestrator's clauses. Returns (clauses, problems). Unknown types/relations are dropped and reported,
-    never mapped to a default (the old keyword parser silently turned unknown relations into 'front')."""
+    never mapped to a default (the old keyword parser silently turned unknown relations into 'front').
+    Call on expand_counts(orch_out) so plural anchors are separate instances."""
     anchors = orch_out.get("anchors") or []
     n = len(anchors)
     out, problems = [], []
@@ -110,6 +137,8 @@ def normalize(orch_out: Dict) -> Tuple[List[Dict], List[str]]:
             cc["frame_object"] = int(fo) if _num(fo) is not None and 0 <= int(fo) < n else a
             conf = _num(c.get("frame_confidence"))
             cc["frame_confidence"] = 1.0 if conf is None else min(1.0, max(0.0, conf))
+        if t == "between" and not c.get("other") and (anchors[a] or {}).get("count", 1) not in (None, 1):
+            problems.append(f"clause {k}: call expand_counts first"); continue
         if t in ("between", "toward", "away"):
             o = c.get("other")
             lst = o if isinstance(o, list) else [o]
