@@ -250,7 +250,7 @@ def create_planner_response_msp_point(frontier_node_list, room_node_list, region
             "target_point_xyz": genai.protos.Schema(
                 type=genai.protos.Type.ARRAY,
                 items=genai.protos.Schema(type=genai.protos.Type.NUMBER),
-                description="Return [x, y, z] in HABITAT WORLD coordinates (meters).",
+                description="Return [x, y, z] in meters, in the same coordinate frame as the object positions in the scene graph.",
             ),
             "explanation_conf": genai.protos.Schema(type=genai.protos.Type.STRING, description="Explain confidence."),
             "confidence_level": genai.protos.Schema(type=genai.protos.Type.NUMBER, description="0..1"),
@@ -374,7 +374,7 @@ class VLMPlannerEQAGemini:
         msp_extra = ""
         if self._answer_mode == "msp_point":
             msp_extra = (
-                "\nIf answering with a point, output [x,y,z] as HABITAT WORLD coordinates in meters, consistent with object centers in the scene graph."
+                "\nIf answering with a point, output [x,y,z] in meters, in the same coordinate frame as the object positions in the scene graph."
             )
 
         prompt = f"""You are an excellent hierarchical graph planning agent.

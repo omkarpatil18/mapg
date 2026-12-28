@@ -104,7 +104,8 @@ def load_questions_msp_csv(qpath: str):
         reader = csv.DictReader(f)
         for row in reader:
             data.append(row)
-    return data
+    from src.utils.task_note import apply as _task_note
+    return _task_note(data)  # MAPG_TASK_NOTE: the same task text for every method (empty by default)
 
 
 def is_msp_csv(qpath: str) -> bool:

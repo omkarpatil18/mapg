@@ -22,6 +22,7 @@ Usage:
 """
 import argparse, csv, glob, json, math, os, sys
 from collections import OrderedDict
+import re
 import numpy as np
 
 MAPG_FILE, GEQA_FILE = "results_where_multi_agent.json", "claude_images_True.json"
@@ -69,11 +70,23 @@ class Split:
         self.grp = [GROUP.get(x, "other") for x in self.rel]
         self.vert = [g == "above/below" for g in self.grp]
         self.tau = np.clip(0.5 * np.linalg.norm(self.ann - self.anc, axis=1), 0.25, 1.0)
+        # Fixes (MAPG_EVAL_LEGACY=1 restores the paper's scoring):
+        #  - "between" rows: anchor_center is the spawn (between split) or an arbitrary object (main), so the
+        #    anchor-relative tolerance is meaningless there; use a fixed 0.5 m.
+        #  - "near" rows (no direction): score the distance from the anchor only, |r_pred - r_label|.
+        legacy = os.environ.get("MAPG_EVAL_LEGACY", "0") == "1"
+        q = [r["msp_question"].lower() for r in self.rows]
+        self.between = [(not legacy) and "between" in x for x in q]
+        self.near = [(not legacy) and self.rel[i] == "other" and re.search(r"\bnear\b", q[i]) is not None and not self.between[i]
+                     for i in range(len(q))]
+        self.tau = np.where(self.between, 0.5, self.tau)
         self.N = len(self.rows)
         self.dir_rows = [i for i, g in enumerate(self.grp) if g in ("front/behind", "left/right")]
         self.side_rows = [i for i, g in enumerate(self.grp) if g != "other"]
 
     def err(self, p, i):
+        if self.near[i]:
+            return abs(math.hypot(*(p - self.anc[i])[[0, 2]]) - math.hypot(*(self.ann[i] - self.anc[i])[[0, 2]]))
         d = p - self.ann[i]
         return float(np.linalg.norm(d)) if self.vert[i] else float(math.hypot(d[0], d[2]))
 

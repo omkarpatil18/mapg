@@ -20,12 +20,24 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-_NUM = re.compile(r"(\d+(?:\.\d+)?)\s*(?:m\b|meters?|metres?)")
+_UNITS = {"m": 1.0, "meter": 1.0, "meters": 1.0, "metre": 1.0, "metres": 1.0, "cm": 0.01, "centimeter": 0.01,
+          "centimeters": 0.01, "centimetre": 0.01, "centimetres": 0.01, "ft": 0.3048, "foot": 0.3048, "feet": 0.3048,
+          "inch": 0.0254, "inches": 0.0254}
+_WORDS = {"half a": 0.5, "half": 0.5, "a": 1.0, "one": 1.0, "two": 2.0, "three": 3.0, "four": 4.0, "five": 5.0,
+          "six": 6.0, "seven": 7.0, "eight": 8.0, "nine": 9.0, "ten": 10.0, "a couple of": 2.0}
+_UNIT_RE = "|".join(sorted(_UNITS, key=len, reverse=True))
+_NUM = re.compile(r"(\d+(?:\.\d+)?|" + "|".join(sorted(map(re.escape, _WORDS), key=len, reverse=True)) + r")\s*-?\s*(" + _UNIT_RE + r")\b")
 
 
 def parse_metric(text: str) -> Optional[float]:
+    """First distance in the text, in metres: '1.5m', '50 cm', 'two meters', '3 feet', 'half a meter'. None if absent
+    (a fallback only: the Orchestrator's program states distances in metres)."""
     m = _NUM.search((text or "").lower())
-    return float(m.group(1)) if m else None
+    if not m:
+        return None
+    v = _WORDS.get(m.group(1))
+    v = float(m.group(1)) if v is None else v
+    return v * _UNITS[m.group(2)]
 
 
 def _clause_terms(c: Dict, X, Z):

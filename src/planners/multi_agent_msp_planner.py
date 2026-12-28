@@ -35,6 +35,10 @@ def _write_json(path: Path, obj: Any) -> None:
     except Exception as e:
         print(f"[MSP] Failed to write json {path}: {e}")
 
+def _program_on() -> bool:
+    return os.environ.get("MAPG_PROGRAM", "1") == "1"
+
+
 class MultiAgentMSPPlanner:
     def __init__(self, cfg, sg_sim, question, out_path=".", answer_mode="where", **kwargs):
         self.cfg = cfg
@@ -111,6 +115,52 @@ class MultiAgentMSPPlanner:
         except Exception:
             pass
         return None
+
+    def _run_program(self, orch_out, ground_out, objects, primary_anchor_id, anchor_pos, spatial_out, agent_pos_hab, point_xyz):
+        """Evaluate the Orchestrator's spatial program (src/multi_agent/program.py) on the grounded anchors.
+        Anchor 0 is the locked primary anchor; other anchors are matched to grounded objects by label, in order.
+        Fronts come from the Spatial Agent (anchor 0: this step's call, after any Orient/axis fix; other objects that a
+        clause's frame refers to: one extra Spatial call each)."""
+        from src.multi_agent.program import normalize, evaluate, needs_front
+        clauses, problems = normalize(orch_out)
+        info = {"problems": problems, "clauses": clauses, "goal": None}
+        if not clauses:
+            return info
+        anchors = orch_out.get("anchors") or []
+        obj_by_id = {o["id"]: o for o in objects}
+        ga = [g for g in (ground_out.get("grounded_anchors") or []) if str(g.get("matched_object_id")) in obj_by_id]
+        label = lambda i: str((anchors[i] or {}).get("label", "") if isinstance(anchors[i], dict) else "").strip().lower()
+        idmap, used = {}, set()
+        first = primary_anchor_id
+        if str(orch_out.get("composition_logic", "")).lower() == "between" and anchors:
+            g0 = next((g for g in ga if str(g.get("anchor_label", "")).strip().lower() == label(0)), None)
+            if g0 is not None:
+                first = str(g0["matched_object_id"])
+        idmap[0] = first; used.add(first)
+        for i in range(1, len(anchors)):
+            g = next((g for g in ga if str(g.get("anchor_label", "")).strip().lower() == label(i)
+                      and str(g["matched_object_id"]) not in used), None)
+            if g is not None:
+                idmap[i] = str(g["matched_object_id"]); used.add(idmap[i])
+        pos = {i: (np.asarray(anchor_pos, float) if oid == primary_anchor_id else np.asarray(obj_by_id[oid]["position"], float))
+               for i, oid in idmap.items() if oid == primary_anchor_id or oid in obj_by_id}
+        fronts = {}
+        for i in needs_front(clauses):
+            if i not in idmap:
+                continue
+            if idmap[i] == primary_anchor_id and spatial_out.get("ok") and "theta_front_cam" in spatial_out:
+                fronts[i] = float(FX.front_world(spatial_out))
+            elif idmap[i] in obj_by_id:
+                so = self.spatial.process(self.blackboard, obj_by_id[idmap[i]])
+                if so.get("ok") and "theta_front_cam" in so:
+                    fronts[i] = float(FX.front_world(so))
+        viewer = {"robot_start": getattr(self.blackboard, "start_pose_hab", None), "robot_now": np.asarray(agent_pos_hab, float)}
+        goal, ev = evaluate(clauses, pos, fronts, viewer, y_default=float(point_xyz[1]))
+        info.update(goal=goal, anchor_ids={str(k): v for k, v in idmap.items()}, fronts_world={str(k): round(v, 4) for k, v in fronts.items()},
+                    n_used=len(ev.get("used", [])), skipped=ev.get("skipped", []),
+                    **{k: v for k, v in ev.items() if k not in ("used", "skipped")})
+        info["clauses"] = [{k: v for k, v in c.items() if not k.startswith("_")} for c in clauses]
+        return info
 
     def _free_space_balls(self, max_dy: float = 1.0):
         """Free-space discs (x, z, clearance) in the Habitat frame from Hydra place nodes (the robot's own map, not the
@@ -252,6 +302,8 @@ class MultiAgentMSPPlanner:
         click.secho("-" * 60, fg="white")
         
         # 1. Update Blackboard
+        if getattr(self.blackboard, "start_pose_hab", None) is None:
+            self.blackboard.start_pose_hab = [round(float(v), 3) for v in agent_pos_hab]   # where the robot started (viewer frame 'robot_start')
         self.blackboard.update_state(
             t=step_num,
             pose=agent_pos_hab,
@@ -328,7 +380,7 @@ class MultiAgentMSPPlanner:
 
         # 2. Agent 1: Orchestrate
         orch_out =self.cot.process(self.blackboard) if self.cot is not None else self.orchestrator.process(self.blackboard)
-        if os.environ.get("MAPG_MULTI_ANCHOR", "1") == "1" and isinstance(orch_out, dict):
+        if os.environ.get("MAPG_MULTI_ANCHOR", "1") == "1" and isinstance(orch_out, dict) and not _program_on():
             # "the two arm chairs" -> two anchors (multi-anchor mode only; earlier runs unchanged)
             from src.multi_agent.compose import expand_plural_anchors
             _exp = expand_plural_anchors(orch_out.get("anchors") or [])
@@ -617,9 +669,15 @@ class MultiAgentMSPPlanner:
             # 5. Agent 4: Verify
             verification = self.verifier.process(self.blackboard)
             if verification.get("status") == "FAIL":
-                self.blackboard.global_history += f"Step {step_num} FAIL: {verification.get('feedback')}\n"
+                comp = str(verification.get("component", "none"))
+                self.blackboard.global_history += f"Step {step_num} FAIL ({comp}): {verification.get('feedback')}\n"
+                if _program_on() and comp == "grounding" and self.locked_anchor_id:
+                    # wrong object: release the lock so the Grounding Agent picks again (it is told to blacklist the rejected id)
+                    self.fx_info.setdefault("verifier_released", []).append({"step": step_num, "id": self.locked_anchor_id})
+                    self.locked_anchor_id = None
+                # 'program': the Orchestrator re-parses next step with the feedback in its history; 'front': another view
                 fid = str(frontiers[0]["id"]) if frontiers else ""
-                return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": f"Verifier rejected logic: {verification.get('feedback')}"})
+                return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": f"Verifier rejected ({comp}): {verification.get('feedback')}"})
 
         # (QA Agent call has been moved to the MCQ Fast Path above)
 
@@ -735,6 +793,23 @@ class MultiAgentMSPPlanner:
             except Exception as e:  # never let the optional path break an episode
                 click.secho(f"[MSP] multi-anchor composition failed, keeping single-anchor point: {e!r}", fg="red")
 
+        # Spatial program (MAPG_PROGRAM=1, default on this branch): the Orchestrator's clauses decide relation, distance and
+        # frame; code evaluates them (src/multi_agent/program.py). The legacy point above is kept in the trace.
+        program_info = None
+        if _program_on() and isinstance(orch_out, dict) and orch_out.get("clauses"):
+            try:
+                program_info = self._run_program(orch_out, ground_out, objects, primary_anchor_id, anchor_pos, spatial_out,
+                                                 agent_pos_hab, point_xyz)
+                if program_info.get("goal") is not None:
+                    point_xyz = np.asarray(program_info["goal"], dtype=np.float32)
+                    click.secho(f"[Program] goal {np.round(point_xyz, 2).tolist()} from {program_info['n_used']} clauses "
+                                f"(skipped {program_info['skipped']})", fg="cyan")
+                else:
+                    click.secho(f"[Program] no goal ({program_info.get('problems') or program_info.get('skipped')}); keeping the legacy point", fg="yellow")
+            except Exception as e:
+                click.secho(f"[Program] failed, keeping the legacy point: {e!r}", fg="red")
+                program_info = {"error": repr(e)}
+
         # Extract the continuous PDF parameters from the shared debug trace 
         # (All candidates share the same anchor-centric pdf params)
         extracted_pdf_params = {}
@@ -841,10 +916,12 @@ class MultiAgentMSPPlanner:
                  "target_location": point_xyz.tolist(),
                  "top_k_objects": top_k_objects,
                  **({"multi_anchor": multi_anchor_info} if multi_anchor_info else {}),
+                 **({"program": program_info} if program_info else {}),
                  **({"fixes": self.fx_info} if self.fx_info else {})
              })
              
-        is_location_target = any(w in orch_out.get("target_entity", "").lower() for w in ["location", "region", "point", "place", "area"])
+        is_location_target = (str(orch_out.get("answer_type", "")).lower() == "point") or any(
+            w in orch_out.get("target_entity", "").lower() for w in ["location", "region", "point", "place", "area"])
 
         # LOGIC A: If the target is explicitly a location, and we calculated the geometry successfully, go there directly!
         if is_location_target and self.locked_anchor_id:

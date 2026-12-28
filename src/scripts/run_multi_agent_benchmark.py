@@ -67,7 +67,8 @@ def load_questions_msp_csv(qpath: str):
         reader = csv.DictReader(f)
         for row in reader:
             data.append(row)
-    return data
+    from src.utils.task_note import apply as _task_note
+    return _task_note(data)  # MAPG_TASK_NOTE: the same task text for every method (empty by default)
 
 def _warmup_like_eqa(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, output_path, segmenter=None, save_image=True, num_yaws=8):
     """360-degree look-around in place: num_yaws headings, then back to the start heading.
@@ -346,7 +347,7 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
                     for _k in range(pre_answer_max_extra_steps):
                         target_hab = None
                         if chosen_id == "POINT_GUESS":
-                            pg = extra.get("target_xyz_hab", None)
+                            pg = extra.get("target_xyz_hab", extra.get("target_location", None))  # the planner writes target_location
                             if isinstance(pg, list) and len(pg) == 3: target_hab = np.asarray(pg, dtype=np.float32)
                         elif chosen_id:
                             try:

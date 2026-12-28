@@ -142,9 +142,11 @@ def _camera_theta_to_world(vlm_theta: float, agent_yaw: float) -> float:
 
 
 def _parse_q_dist(question: str) -> float:
-    import re
-    m = re.search(r"(\d+(?:\.\d+)?)\s*meters?", (question or "").lower())
-    return float(m.group(1)) if m else 1.0
+    """Legacy single-anchor distance (the program path takes per-clause distances from the Orchestrator).
+    One parser for the whole code base (compose.parse_metric: m/cm/feet/number words); 1.0 m when none is stated."""
+    from src.multi_agent.compose import parse_metric
+    d = parse_metric(question)
+    return d if d is not None else 1.0
 
 
 def _unit_dir_from_theta_phi(theta: float, phi: float) -> np.ndarray:

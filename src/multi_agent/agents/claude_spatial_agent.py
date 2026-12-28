@@ -171,15 +171,14 @@ class ClaudeSpatialAgent:
           FRONT       -> therefore the front faces <direction>. If the object has no user-defined front, say so and fall back to the side
                          that faces the open room rather than a wall, with low confidence.
           CHECK       -> is that consistent with what the photo shows (which side of the object is visible)?
-          CONSEQUENCE -> where behind, left-of and right-of the object are, from the OBJECT's own perspective.
 
         Four worked examples, deliberately on objects you will not be asked about:
           * lectern.      USE: a speaker stands behind it facing an audience. COMPANIONS: rows of chairs are 'to the LEFT (+80 deg)'.
-            FRONT: faces the audience -> LEFT (+1.57). CONSEQUENCE: behind it is to the right; its own left is away from the camera.
+            FRONT: faces the audience -> LEFT (+1.57).
           * barber chair. USE: a customer sits facing a mirror. COMPANIONS: the mirror is 'straight ahead (-5 deg)' on a wall 0.8 m away.
-            FRONT: faces the mirror -> away from the camera (0.0). CONSEQUENCE: behind it is toward the camera.
+            FRONT: faces the mirror -> away from the camera (0.0).
           * bookshelf.    USE: a reader stands in front of the shelves to take a book. COMPANIONS: a wall is 'toward the camera (closer to you) (+175 deg)' 0.2 m away,
-            so the shelves open toward the camera. FRONT: toward the camera (3.14). CONSEQUENCE: behind it is the wall; its own left is the RIGHT of the image.
+            so the shelves open toward the camera. FRONT: toward the camera (3.14).
           * coat rack (free-standing pole). USE: coats hang on it from any side; no user-defined front. COMPANIONS: none that matter.
             FRONT: no intrinsic front -> the side facing the room, away from the nearest wall ('to the LEFT (+85 deg)') -> RIGHT (-1.57), low confidence.
 
@@ -187,7 +186,8 @@ class ClaudeSpatialAgent:
         The scene-graph list is a noisy map: positions are object centres, it does not say which wall anything stands against
         or hangs on, and it may be incomplete. The PHOTO is the authority on what you can actually see; use the list to locate
         companions and to resolve what the photo leaves ambiguous, never to overrule a side you can clearly see.
-        {comp_line}IGNORE the distance in the question and where the question wants the robot to go: only the object's FRONT matters here.
+        {comp_line}IGNORE the distance in the question: only the object's FRONT matters here. Words in the question that name another
+        object or room the object faces or opens onto ("the door towards the room") are evidence for the front.
         Check GLOBAL FAILURE HISTORY: if a previous front direction was rejected, reconsider it.
         If the object is visible but the grounding agent could not ground it, give a frontier id towards it in 'target_frontier_id', else 'NONE'.
 

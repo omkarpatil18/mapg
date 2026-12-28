@@ -16,6 +16,10 @@ def encode_image(image_path: str) -> str:
 class VerifierOutput(BaseModel):
     reasoning: str
     status: Literal["PASS", "FAIL"]
+    component: Literal["none", "program", "grounding", "front"] = Field(default="none", description=(
+        "If FAIL, which step is wrong: 'program' (the query was parsed into the wrong objects, relations, distances or "
+        "frame), 'grounding' (the robot picked the wrong object or instance), 'front' (the stated front of the object "
+        "does not match the image). 'none' if PASS."))
     feedback: str = Field(description="If FAIL, explain what went wrong so the system can recover.")
 
 class ClaudeVerifierAgent:
@@ -43,11 +47,15 @@ class ClaudeVerifierAgent:
         {blackboard.get_ledger_str()}
         
         Task:
-        1. Check if the Orchestrator's logic makes sense for the question.
-        2. Look at the image: Does the Spatial Agent's calculated 'theta_cam' (egocentric front direction) logically align with the object visible in the image? 
-        CRITICAL RULE: The Spatial agent reasons in egocentric 'theta_cam' (negative=Right, positive=Left). The system mathematically converts this to a global 'theta' using the agent's yaw. Do NOT flag a contradiction just because the global 'theta' is positive while the text reasoning discusses a negative 'theta_cam'.
+        1. Program: does every Orchestrator clause come from words in the question, with the right objects, relation,
+           distance and frame of reference ('object' = the object's own sides, 'viewer' = as seen by a person looking at it)?
+        2. Grounding: is the grounded object the one the question describes (including modifiers)?
+        3. Front: look at the image. Does the Spatial Agent's stated FRONT of the object ('front_direction' and
+           'theta_front_cam': the direction the object's front faces in the camera frame, 0 = away from the camera,
+           +1.57 = left of the image, -1.57 = right, 3.14 = toward the camera) match the side its user faces?
+           Note: 'theta_cam' / 'theta' in the ledger are the GOAL direction derived from the front, not the front itself.
         3. CRITICAL RULE: Be lenient on exact label nomenclature. If the Orchestrator/Grounding agents selected a 'sofa' instead of a 'couch', or a 'monitor' instead of a 'tv', DO NOT fail them. Accept synonymous or functionally equivalent object labels.
-        4. If an agent hallucinated or made a clear error in the visual mapping, output FAIL with feedback. Otherwise, output PASS.
+        4. If one of these is clearly wrong, output FAIL, name it in 'component', and explain in 'feedback'. Otherwise, output PASS.
         """
         
         content = [{"type": "text", "text": prompt}]
@@ -82,7 +90,10 @@ class ClaudeVerifierAgent:
             blackboard.append_event("Verifier(Claude)", "Critique", parsed, parsed["status"])
             return parsed
         except Exception as e:
-            return {"status": "PASS", "feedback": f"Verifier error (Claude), defaulting to pass: {e}", "reasoning": ""}
+            # no verdict: the planner proceeds, but the ledger does not record a PASS that never happened
+            out = {"status": "ERROR", "component": "none", "feedback": f"Verifier error (Claude): {e}", "reasoning": ""}
+            blackboard.append_event("Verifier(Claude)", "Error", out, "ERROR")
+            return out
 
 
 V2_SYS = """You are the Verifier of a robot that grounds spatial queries. Make two checks and output exactly ONE JSON object:

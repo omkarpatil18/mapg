@@ -74,7 +74,7 @@ def _answer_schema(mode, object_node_list, Answer_options):
             "explanation_ans": {"type": "string", "description": "Explain why this [x,y,z] corresponds to the MSP target location."},
             "anchor_object_id": {"type": "string", "description": "Anchor object id from the MSP question (e.g., Plant_526)."},
             "target_point_xyz": {"type": "array", "items": {"type": "number"},
-                                 "description": "Return [x, y, z] in HABITAT WORLD coordinates (meters)."},
+                                 "description": "Return [x, y, z] in meters, in the same coordinate frame as the object positions in the scene graph."},
             **conf,
         }
     else:
