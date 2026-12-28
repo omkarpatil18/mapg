@@ -289,8 +289,8 @@ class SceneGraphSim:
     def _infer_room_name(self, object_names):
         try:
             import os, json
-            import anthropic
-            client_claude = anthropic.Anthropic(api_key=os.environ["CLAUDE_API_KEY"])
+            from src.multi_agent.claude_client import make_claude_client
+            client_claude = make_claude_client()
             
             sys_prompt = "You are a spatial reasoning AI. Output JSON containing a single key 'room' with the most likely room name in lowercase."
             prompt = f"Given the list of objects: {object_names}. Which room are these objects most likely found in? Keep explanation very brief."

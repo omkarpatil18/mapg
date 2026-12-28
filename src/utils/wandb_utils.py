@@ -38,12 +38,16 @@ def init_wandb_run(
 
     git_info = _get_git_info()
 
+    try:  # start_method was removed from wandb.Settings in newer releases (>=0.2x)
+        settings = wandb.Settings(start_method="thread")
+    except Exception:
+        settings = None
     run = wandb.init(
         project=project,
         entity=entity,
         name=run_name or cfg_dict.get("exp_name", None),
         config={**cfg_dict, **git_info},
-        settings=wandb.Settings(start_method="thread"),
+        settings=settings,
     )
     return run
 

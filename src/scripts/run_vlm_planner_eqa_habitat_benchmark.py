@@ -69,6 +69,8 @@ def dump_sg_objects(sg_sim, tag="", max_items=200):
 # -----------------------------
 # Minimal CSV loaders for MSP
 # -----------------------------
+from src.utils.bench_spawn import spawn_for
+
 def load_init_poses_csv(init_pose_path: str):
     """
     Supports both:
@@ -77,6 +79,8 @@ def load_init_poses_csv(init_pose_path: str):
     Returns dict: scene_floor -> {"init_pts": np.array([x,y,z]), "init_angle": float}
     """
     out = {}
+    if not init_pose_path or not os.path.exists(init_pose_path):
+        return out  # MAPG-Bench release files carry the spawn in every question row (src/utils/bench_spawn.py)
     with open(init_pose_path, "r") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -115,7 +119,7 @@ def main(cfg):
     if is_msp_csv(qpath):
         click.secho("[mode] Detected MSP question CSV (msp_question column found).", fg="cyan")
         questions_data = load_questions_msp_csv(qpath)
-        init_pose_data = load_init_poses_csv(cfg.data.init_pose_data_path)
+        init_pose_data = load_init_poses_csv(cfg.data.get("init_pose_data_path", "") if hasattr(cfg.data, "get") else getattr(cfg.data, "init_pose_data_path", ""))
         is_msp = True
     else:
         click.secho("[mode] Detected EQA question CSV.", fg="cyan")
@@ -137,7 +141,10 @@ def main(cfg):
 
     successes = 0
 
+    only_rows = set(int(x) for x in (cfg.data.get("only_rows", None) or []))  # optional subset rerun
     for question_ind in tqdm(range(len(questions_data))):
+        if only_rows and question_ind not in only_rows:
+            continue
 
         if is_msp:
             q = questions_data[question_ind]
@@ -187,8 +194,9 @@ def main(cfg):
         rr_logger = RRLogger(question_path)
 
         # Extract initial pose
-        init_pts = init_pose_data[scene_floor]["init_pts"]
-        init_angle = init_pose_data[scene_floor]["init_angle"]
+        spawn = spawn_for(questions_data[question_ind], init_pose_data, scene_floor)
+        init_pts = spawn["init_pts"]
+        init_angle = spawn["init_angle"]
 
         # TSDF setup
         pts_normal = pos_habitat_to_normal(init_pts)
@@ -250,9 +258,20 @@ def main(cfg):
         dump_sg_objects(sg_sim, tag=f"init_view q={question_ind} scene={scene_floor}")
 
         # Instantiate planner (Gemini)
-        if "gpt" in cfg.vlm.name.lower():
+        # vlm.shared_planner: run the Claude planner code (same prompt / tool schema / parsing) with whatever model
+        # MAPG_CLAUDE_BACKEND serves, e.g. MAPG_CLAUDE_BACKEND=openai + MAPG_OPENAI_MODEL=gpt-6-luna
+        use_shared = bool(cfg.vlm.get("shared_planner", False))
+        if "gpt" in cfg.vlm.name.lower() and not use_shared:
             # (Optional) You can later extend GPT planner similarly if you want MSP there too
             vlm_planner = VLMPlannerEQAGPT(cfg.vlm, sg_sim, vlm_question, vlm_pred_candidates, choices, answer, question_path)
+        elif "claude" in cfg.vlm.name.lower() or use_shared:
+            from src.planners.vlm_planner_benchmark_claude import VLMPlannerEQAClaude
+            vlm_planner = VLMPlannerEQAClaude(
+                cfg.vlm, sg_sim, vlm_question,
+                pred_candidates=None if is_msp else vlm_pred_candidates, choices=None if is_msp else choices,
+                answer=None if is_msp else answer, output_path=question_path,
+                anchor_object_id=primary_object if is_msp else None,
+            )
         elif "gemini" in cfg.vlm.name.lower():
             if is_msp:
                 # uses cfg.vlm.answer_mode: "msp_object" or "msp_point"
@@ -274,8 +293,9 @@ def main(cfg):
         click.secho(f"Index:{question_ind} Scene: {scene} Floor: {floor}", fg="green")
         click.secho(f"Question:\n{vlm_planner._question}\n", fg="green")
 
-        num_steps = 3
+        num_steps = int(getattr(cfg.planner, "num_steps", 3))  # upstream GraphEQA uses 20; old benchmark runs used 3
         succ = False
+        last_pred = None  # last answer proposed, kept even if never confident
         planning_steps = 0
         traj_length = 0.0
 
@@ -284,6 +304,8 @@ def main(cfg):
         for cnt_step in range(num_steps):
             start = time.time()
             target_pose, target_id, is_confident, confidence_level, answer_output = vlm_planner.get_next_action()
+            if isinstance(answer_output, dict) and answer_output:
+                last_pred = dict(answer_output)
             click.secho(
                 f"VLM planning time for overall step {cnt_step} and vlm step {planning_steps} is {time.time()-start}",
                 fg="green",
@@ -387,6 +409,8 @@ def main(cfg):
             "confidence_level": float(final_pred.get("confidence_level", 0.0)) if isinstance(final_pred, dict) else 0.0,
             "traj_length": traj_length,
             "final_pred": final_pred,
+            "last_pred": last_pred,
+            "num_steps_budget": num_steps,
             "mode": "msp" if is_msp else "eqa",
             "answer_mode": getattr(cfg.vlm, "answer_mode", "eqa"),
         }

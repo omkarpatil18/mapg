@@ -1,3 +1,5 @@
+import os
+import re
 import numpy as np
 import json
 import click
@@ -11,6 +13,12 @@ from src.planners.vlm_planner_msp_debug import MSPEngineSmart, _parse_q_dist
 
 # Import the new Multi-Agent components
 from src.multi_agent.blackboard import Blackboard
+from src.multi_agent import fixes as FX
+from src.multi_agent.bev_verifier import verify_bev, dominant_axis
+from src.multi_agent.agents.claude_verifier_agent import verify_v2
+from src.multi_agent.geometry import target_theta_cam, wrap
+import math
+from src.envs.utils import pos_habitat_to_normal
 from src.multi_agent.agents.orchestrator_agent import OrchestratorAgent
 from src.multi_agent.agents.grounding_agent import GroundingAgent
 from src.multi_agent.agents.spatial_agent import SpatialAgent
@@ -54,6 +62,12 @@ class MultiAgentMSPPlanner:
         self.orchestrator = AgentFactory.create_agent("orchestrator", provider=o_prov)
         self.grounder = AgentFactory.create_agent("grounding", provider=g_prov)
         self.spatial = AgentFactory.create_agent("spatial", provider=s_prov)
+        # Ablation (MAPG_ABLATION=cot): one chain-of-thought call replaces Orchestrator + Spatial Agent (paper Table III)
+        self.cot = None
+        if os.environ.get("MAPG_ABLATION", "") == "cot":
+            from src.multi_agent.agents.cot_fat_agent import CotFatAgent
+            self.cot = CotFatAgent()
+            click.secho("[Ablation] CoT fat planner replaces Orchestrator + Spatial Agent", fg="magenta", bold=True)
         self.verifier = AgentFactory.create_agent("verifier", provider=v_prov)
         self.logical = AgentFactory.create_agent("logical", provider=l_prov)
         self.qa = AgentFactory.create_agent("qa", provider=q_prov)
@@ -73,6 +87,10 @@ class MultiAgentMSPPlanner:
         
         # Persistent context
         self.locked_anchor_id = None
+        # MAPG_FIXES state (src/multi_agent/fixes.py)
+        self.fx_banned, self.fx_switch, self.fx_best, self.fx_wait = set(), None, None, 0
+        self.fx_views, self.fx_view_tries, self.fx_faced, self.fx_anchor_hab, self.fx_anchor_name = [], 0, 0, None, None
+        self.fx_info = {"fixes": sorted(FX.FIXES)} if FX.FIXES else {}
 
     def _get_room_for_node(self, node_id: str) -> Optional[str]:
         """Traverse the Habitat scene graph hierarchy (Node -> Region -> Room)."""
@@ -93,6 +111,109 @@ class MultiAgentMSPPlanner:
         except Exception:
             pass
         return None
+
+    def _free_space_balls(self, max_dy: float = 1.0):
+        """Free-space discs (x, z, clearance) in the Habitat frame from Hydra place nodes (the robot's own map, not the
+        simulator navmesh), kept near the agent's height. Empty list if unavailable."""
+        from src.envs.utils import pos_normal_to_habitat
+        out = []
+        try:
+            agent = getattr(self.sg_sim, "curr_agent_pos", None)
+            ay = float(pos_normal_to_habitat(np.asarray(agent, dtype=np.float32))[1]) if agent is not None else None
+            for node in self.sg_sim.pipeline.graph.nodes:
+                if "p" not in node.id.category.lower():
+                    continue
+                r = float(getattr(node.attributes, "distance", 0.0) or 0.0)
+                if r <= 0.05:
+                    continue
+                p = pos_normal_to_habitat(np.asarray(node.attributes.position, dtype=np.float32))
+                if ay is not None and abs(float(p[1]) - ay) > max_dy:
+                    continue
+                # +margin (MAPG_FREE_MARGIN, default 0.25 m): place discs are sparse; offline, +0.25 m covers the human goal
+                # on 74/83 horizontal rows (vs 61 unenlarged) at no accuracy cost.
+                import os as _os
+                out.append((float(p[0]), float(p[2]), r + float(_os.environ.get("MAPG_FREE_MARGIN", "0.25"))))
+        except Exception as e:
+            click.secho(f"[MSP] free-space discs unavailable: {e!r}", fg="yellow")
+        return out
+
+    def _single_cot_step(self, objects, frontiers, agent_pos_hab, agent_yaw_rad, img_path, finalize_step):
+        """MAPG_ABLATION=single: the single chain-of-thought agent decides; only the shared geometry back end is reused
+        (camera->world conversion, the kernel point estimate and the multi-anchor composition for "between")."""
+        import math
+        from src.multi_agent.geometry import camera_theta_to_world
+        if getattr(self, "single_agent", None) is None:
+            from src.multi_agent.agents.single_cot_agent import SingleCotAgent
+            self.single_agent = SingleCotAgent()
+            self.single_steps = 0
+        self.single_steps += 1
+        budget = int(os.environ.get("MAPG_SINGLE_STEPS", "20"))
+        single = os.path.join(os.path.dirname(img_path or ""), "current_img.png")
+        image = single if os.path.exists(single) else img_path
+        out = self.single_agent.step(self.blackboard.question, image, objects, frontiers, agent_pos_hab, agent_yaw_rad,
+                                     max(0, budget - self.single_steps))
+        self.blackboard.append_event("SingleCoT", "Step", {k: (str(v)[:1500] if k == "reasoning" else v) for k, v in out.items()},
+                                     "PASS" if out.get("ok") else "FAIL")
+        pos = {o["id"]: o for o in objects}
+        fpos = {str(f["id"]): f for f in frontiers}
+
+        def explore(thought):
+            fid = str(frontiers[0]["id"]) if frontiers else ""
+            return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0,
+                                 {"action_type": "goto_frontier" if fid else "lookaround", "chosen_id": fid, "thought": thought})
+
+        if not out.get("ok"):
+            return explore(f"Single CoT step failed ({out.get('error')}); default exploration.")
+        act, tid, why = out["action"], out["target_id"], str(out.get("reasoning", ""))[:400]
+        if act == "lookaround":
+            return finalize_step(None, "", False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": why})
+        if act == "explore":
+            if tid in fpos:
+                return finalize_step(np.asarray(fpos[tid]["position"], np.float32), tid, False, 0.0,
+                                     {"action_type": "goto_frontier", "chosen_id": tid, "thought": why})
+            return explore(f"Single CoT chose an unknown frontier {tid}; default exploration.")
+        if act == "goto_object":
+            if tid in pos:
+                return finalize_step(np.asarray(pos[tid]["position"], np.float32), tid, False, 0.0,
+                                     {"action_type": "goto_frontier", "chosen_id": tid, "thought": why})
+            return explore(f"Single CoT chose an unknown object {tid}; default exploration.")
+        if act != "answer":
+            return explore(f"Single CoT gave no valid action ({act}); default exploration.")
+
+        # ---- answer: (anchor ids, relation, camera-frame target angle, distance) -> 3D point via the shared back end
+        ids = [re.sub(r"[^A-Za-z0-9_]", "", str(a)) for a in (out.get("anchor_ids") or [])]
+        ids = [a for a in ids if a in pos]
+        if not ids:
+            return explore("Single CoT answered without a mapped anchor id; default exploration.")
+        rel = str(out.get("relation", "directional")).strip().lower()
+        try:
+            ang = math.radians(float(out.get("target_angle_deg", 0.0) or 0.0))
+            dist = max(0.0, float(out.get("distance_m", 0.0) or 0.0))
+            conf = float(out.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return explore("Single CoT gave a non-numeric angle / distance; default exploration.")
+        anchor = pos[ids[0]]; anchor_pos = np.asarray(anchor["position"], np.float32)
+        phi = 0.0 if rel == "above" else (math.pi if rel == "below" else math.pi / 2)
+        kp = {"theta": camera_theta_to_world(ang, agent_yaw_rad), "phi": phi, "kappa": 0.0}
+        pe = self.msp_engine.estimate_point_from_pdf(anchor_pos_hab=anchor_pos, kernel_params=kp, question_dist=dist,
+                                                     anchor_size=anchor.get("size", [0.5, 0.5, 0.5]), planar=True, use_map=True)
+        point = np.asarray(pe["xyz_chosen_hab"], np.float32)
+        info = None
+        if rel not in ("above", "below"):
+            from src.multi_agent.compose import build_clauses, compose_mode
+            btw = rel == "between" and len(ids) >= 2
+            anchors = [{"pos": pos[a]["position"], "metric": None} for a in (ids[:6] if btw else ids[:1])]
+            clauses = build_clauses("between" if btw else "compound", anchors, None if btw else float(kp["theta"]), float(dist),
+                                    primary_kappa=float(pe.get("kappa_used", 20.0)), primary_sigma=float(pe.get("sigma_m_used", 0.15)))
+            xyz, ci = compose_mode(clauses, y=float(point[1]), free_balls=[])
+            point = np.asarray(xyz, np.float32)
+            info = {"logic": "between" if btw else "single", "n_clauses": len(clauses), "anchor_ids": ids[:6] if btw else ids[:1], **ci}
+        click.secho(f"[SingleCoT] answer rel={rel} anchors={ids} angle={out.get('target_angle_deg')} dist={dist} -> {np.round(point, 2).tolist()}", fg="cyan")
+        return finalize_step(point, "POINT_GUESS", True, 0.95, {
+            "action_type": "goto_object", "chosen_id": "POINT_GUESS", "confidence": conf, "thought": why,
+            "target_location": point.tolist(), "pdf_params": {"x0": float(anchor_pos[0]), "y0": float(anchor_pos[1]), "z0": float(anchor_pos[2])},
+            "single_cot": {k: out.get(k) for k in ("anchor_ids", "relation", "target_angle_deg", "distance_m", "confidence")},
+            **({"multi_anchor": info} if info else {})})
 
     def _get_scene_data(self):
         from src.envs.utils import pos_normal_to_habitat
@@ -201,12 +322,95 @@ class MultiAgentMSPPlanner:
             else:
                 click.secho(f"[Planner] QA Fast Path crashed. Proceeding with standard fallback.", fg="red")
         
+        # Ablation MAPG_ABLATION=single: one chain-of-thought call per step replaces all agents and the control logic.
+        if os.environ.get("MAPG_ABLATION", "") == "single":
+            return self._single_cot_step(objects, frontiers, agent_pos_hab, agent_yaw_rad, img_path, finalize_step)
+
         # 2. Agent 1: Orchestrate
-        orch_out = self.orchestrator.process(self.blackboard)
+        orch_out =self.cot.process(self.blackboard) if self.cot is not None else self.orchestrator.process(self.blackboard)
+        if os.environ.get("MAPG_MULTI_ANCHOR", "1") == "1" and isinstance(orch_out, dict):
+            # "the two arm chairs" -> two anchors (multi-anchor mode only; earlier runs unchanged)
+            from src.multi_agent.compose import expand_plural_anchors
+            _exp = expand_plural_anchors(orch_out.get("anchors") or [])
+            if len(_exp) != len(orch_out.get("anchors") or []):
+                click.secho(f"[MSP] plural anchors expanded: {len(orch_out.get('anchors') or [])} -> {len(_exp)}", fg="cyan")
+                orch_out = {**orch_out, "anchors": _exp}
         
         # 3. Agent 2: Ground
         ground_out = self.grounder.process(self.blackboard, orch_out)
-        
+        # Weaker backends (e.g. Gemma-4-31B) sometimes omit matched_object_id or return a non-dict entry; treat it as NONE.
+        if isinstance(ground_out.get("grounded_anchors"), list):
+            ground_out["grounded_anchors"] = [{**g, "matched_object_id": str(g.get("matched_object_id") or "NONE")}
+                                            for g in ground_out["grounded_anchors"] if isinstance(g, dict)]
+
+        # "between" (multi-anchor mode only): pick which instances the question means and keep exploring while a named
+        # object is missing, for at most BETWEEN_WAIT exploration steps (then go on with the ones found, if >= 2).
+        if (os.environ.get("MAPG_MULTI_ANCHOR", "1") == "1" and isinstance(orch_out, dict)
+                and str(orch_out.get("composition_logic", "") or "").lower() == "between"
+                and len(ground_out.get("grounded_anchors") or []) >= 2):
+            from src.multi_agent.compose import select_between_instances, between_entries
+            _group = os.environ.get("MAPG_GROUP_SEARCH", "1") == "1"
+            _sel, _search_around = None, "NONE"
+            if _group:
+                # Group search: one VLM call chooses all named instances together (or NONE when the right one is not
+                # mapped yet); missing ones are searched for at the frontiers around the objects already found.
+                if getattr(self, "group_agent", None) is None:
+                    from src.multi_agent.agents.group_select_agent import GroupSelectAgent
+                    self.group_agent = GroupSelectAgent()
+                _ents = between_entries(ground_out["grounded_anchors"], orch_out.get("anchors") or [], objects)
+                _ga = self.group_agent.process(self.blackboard, _ents)
+                if _ga.get("ok"):
+                    _sel = []
+                    for _e, _oid in zip(_ents, _ga["assignment"]):
+                        _g = {**_e["g"], "matched_object_id": _oid}
+                        if _oid != _e["vlm_pick"]:
+                            _g["between_select_from"] = _e["vlm_pick"]
+                        _sel.append(_g)
+                    _search_around = _ga.get("search_around", "NONE")
+                    click.secho(f"[MSP] group select: {[(e['label'], o) for e, o in zip(_ents, _ga['assignment'])]} search_around={_search_around} | {_ga['reasoning'][:300]}", fg="cyan")
+            if _sel is None:
+                _sel, _notes = select_between_instances(ground_out["grounded_anchors"], orch_out.get("anchors") or [], objects)
+                for _n in _notes:
+                    click.secho(f"[MSP] between select: {_n}", fg="cyan")
+            _found = [g for g in _sel if g["matched_object_id"] != "NONE"]
+            _missing = len(_sel) - len(_found)
+            self.between_wait = getattr(self, "between_wait", 0)
+            _budget = int(os.environ.get("MAPG_BETWEEN_WAIT", "6"))
+            # Group search: the named objects stand close together. Before answering, walk once to the found object the
+            # group agent is surest of and look around there (also when nothing seems missing: a far instance can stand in
+            # for one that is not mapped yet); while something is still missing, explore the frontiers nearest to it.
+            _hub, _fp = None, {o["id"]: np.asarray(o["position"], float) for o in objects}
+            if _group and _found:
+                self.searched_objects = getattr(self, "searched_objects", set())
+                self.visited_frontiers = getattr(self, "visited_frontiers", [])
+                _order = ([_search_around] if _search_around in _fp else []) + [g["matched_object_id"] for g in _found]
+                _hub = next((o for o in _order if o in _fp), None)
+            _visit = _hub if _hub is not None and _hub not in self.searched_objects else None
+            if (_visit is not None and self.between_wait < _budget) or (
+                    _missing and frontiers and (len(_found) < 2 or self.between_wait < _budget)):
+                self.between_wait += 1
+                fid, _why, _look, _tgt = (str(frontiers[0]["id"]) if frontiers else ""), "Exploring.", False, None
+                if _visit is not None:
+                    self.searched_objects.add(_visit)
+                    fid, _tgt, _look = _visit, self.sg_sim.get_position_from_id(_visit), True
+                    _why = f"Walking to {_visit} and looking around for the named objects."
+                elif _hub is not None:
+                    _h = _fp[_hub]
+                    _d = lambda f: float(np.hypot(*(np.asarray(f["position"], float) - _h)[[0, 2]]))
+                    _fresh = lambda f: all(float(np.hypot(*(np.asarray(f["position"], float) - v)[[0, 2]])) > 0.75 for v in self.visited_frontiers)
+                    _near = sorted([f for f in frontiers if _d(f) <= float(os.environ.get("MAPG_GROUP_RADIUS", "5.0")) and _fresh(f)], key=_d)
+                    if _near:
+                        fid, _look = str(_near[0]["id"]), True
+                        self.visited_frontiers.append(np.asarray(_near[0]["position"], float))
+                        _why = f"Exploring the frontier {_d(_near[0]):.1f} m from {_hub}."
+                if fid:
+                    return finalize_step(_tgt if _tgt is not None else self.sg_sim.get_position_from_id(fid), fid, False, 0.0, {
+                        "action_type": "goto_frontier", "chosen_id": fid, "look_after": _look,
+                        "thought": f"Between: {_missing} named object(s) not found yet (search step {self.between_wait}). {_why}"})
+            if _missing:
+                click.secho(f"[MSP] between: {_missing} named object(s) still missing, composing with the {len(_found)} found", fg="yellow")
+            ground_out = {**ground_out, "grounded_anchors": _found, "needs_exploration": False if len(_found) >= 2 else ground_out.get("needs_exploration")}
+
 
 
         if ground_out.get("needs_exploration", False) or not ground_out.get("grounded_anchors"):
@@ -217,51 +421,205 @@ class MultiAgentMSPPlanner:
         if not hasattr(self, "steps_since_anchor_seen"):
             self.steps_since_anchor_seen = 0
 
-        if not self.locked_anchor_id:
-            if not anchor_in_view:
+        if FX.FIXES - FX.SOLO:
+            # ---- MAPG_FIXES: anchor lock / release, cached anchor, facing, two-view front, two-check Verifier (src/multi_agent/fixes.py)
+            obj_by_id = {o["id"]: o for o in objects}
+            ga0 = (ground_out.get("grounded_anchors") or [{}])[0] if anchor_in_view else {}
+            cand_id = str(ga0.get("matched_object_id", "NONE")) if ga0 else "NONE"
+            try: cand_conf = float(ga0.get("confidence", 1.0)) if ga0 else 0.0
+            except (TypeError, ValueError): cand_conf = 1.0
+            if cand_id in self.fx_banned or cand_id not in obj_by_id:
+                cand_id = "NONE"
+
+            def _explore(thought):
                 fid = str(frontiers[0]["id"]) if frontiers else ""
-                action = "goto_frontier" if fid else "lookaround"
-                return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": action, "chosen_id": fid, "thought": "Missing anchors. Exploring."})
+                return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0,
+                                     {"action_type": "goto_frontier" if fid else "lookaround", "chosen_id": fid, "thought": thought})
 
-            # Check primary anchor
-            primary_anchor_id = ground_out["grounded_anchors"][0]["matched_object_id"]
-            if primary_anchor_id == "NONE":
-                 fid = str(frontiers[0]["id"]) if frontiers else ""
-                 return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": "goto_frontier" if fid else "lookaround", "chosen_id": fid, "thought": "Anchor is NONE. Exploring."})
-            
-            # Lock the anchor once found
-            self.locked_anchor_id = primary_anchor_id
-            self.locked_anchor_pos = self.sg_sim.get_position_from_id(self.locked_anchor_id)
-            self.steps_since_anchor_seen = 0
-            click.secho(f"[Anchor Locked] ID: {self.locked_anchor_id}", fg="green", bold=True)
-            # After locking, we navigate near it to verify
-            return finalize_step(self.sg_sim.get_position_from_id(self.locked_anchor_id), self.locked_anchor_id, False, 0.0, {"action_type": "goto_object", "chosen_id": self.locked_anchor_id, "thought": "Anchor locked. Navigating to anchor to cross-reference visual with scene graph."})
-            
-        else:
+            def _lock(aid, why):
+                o = obj_by_id[aid]
+                self.locked_anchor_id, self.locked_anchor_pos = aid, self.sg_sim.get_position_from_id(aid)
+                self.fx_anchor_hab, self.fx_anchor_name = list(o["position"]), o.get("name")
+                self.fx_anchor_size = o.get("size", [0.5, 0.5, 0.5])
+                self.steps_since_anchor_seen, self.fx_views, self.fx_view_tries, self.fx_faced, self.fx_switch = 0, [], 0, 0, None
+                self.fx_info.setdefault("locks", []).append({"step": step_num, "id": aid, "name": o.get("name"), "conf": cand_conf, "why": why})
+                click.secho(f"[Anchor Locked] ID: {aid} ({why})", fg="green", bold=True)
+                return finalize_step(self.locked_anchor_pos, aid, False, 0.0, {"action_type": "goto_object", "chosen_id": aid,
+                                     "thought": f"Anchor locked ({why}). Navigating to anchor to cross-reference visual with scene graph."})
+
+            def _release(why):
+                self.fx_info.setdefault("releases", []).append({"step": step_num, "id": self.locked_anchor_id, "why": why})
+                self.blackboard.global_history += f"Step {step_num}: anchor {self.locked_anchor_id} released: {why}\n"
+                click.secho(f"[Anchor Released] {self.locked_anchor_id}: {why}", fg="red", bold=True)
+                self.locked_anchor_id, self.fx_best, self.fx_wait = None, None, 0
+
+            if self.locked_anchor_id and FX.on("lock"):
+                if cand_id not in ("NONE", self.locked_anchor_id):
+                    if self.fx_switch == cand_id:
+                        _release(f"grounding chose {cand_id} in two consecutive steps")
+                    else:
+                        self.fx_switch = cand_id
+                else:
+                    self.fx_switch = None
+
+            if not self.locked_anchor_id:
+                if cand_id == "NONE":
+                    if self.fx_best and self.fx_best[0] in obj_by_id and (self.fx_wait >= FX.LOCK_WAIT or not frontiers):
+                        return _lock(self.fx_best[0], f"best candidate after {self.fx_wait} exploration steps")
+                    if self.fx_best: self.fx_wait += 1
+                    return _explore("Missing anchors. Exploring.")
+                if FX.on("lock") and cand_conf < FX.LOCK_CONF and frontiers and self.fx_wait < FX.LOCK_WAIT:
+                    self.fx_wait += 1
+                    if self.fx_best is None or cand_conf > self.fx_best[1]:
+                        self.fx_best = (cand_id, cand_conf)
+                    return _explore(f"Candidate anchor {cand_id} at confidence {cand_conf:.2f} < {FX.LOCK_CONF}; exploring before locking.")
+                return _lock(cand_id, f"grounding confidence {cand_conf:.2f}")
+
             primary_anchor_id = self.locked_anchor_id
-            if anchor_in_view and ground_out["grounded_anchors"][0]["matched_object_id"] == self.locked_anchor_id:
-                self.steps_since_anchor_seen = 0
+            seen = cand_id == primary_anchor_id
+            self.steps_since_anchor_seen = 0 if seen else self.steps_since_anchor_seen + 1
+            if FX.on("track") and self.fx_anchor_hab is not None:
+                _o, _how = FX.track_anchor(objects, primary_anchor_id, self.fx_anchor_hab, self.fx_anchor_name)
+                if _how != "same id":
+                    self.fx_info.setdefault("track", []).append({"step": step_num, "how": _how})
+                if _o is not None:
+                    primary_anchor_obj = _o
+                    if _o["id"] != primary_anchor_id:
+                        primary_anchor_id = self.locked_anchor_id = _o["id"]
+                    self.fx_anchor_hab = list(_o["position"])
+                else:
+                    primary_anchor_obj = {"id": primary_anchor_id, "name": self.fx_anchor_name or "object", "position": self.fx_anchor_hab,
+                                          "size": getattr(self, "fx_anchor_size", None) or [0.5, 0.5, 0.5]}
+                self.fx_anchor_size = primary_anchor_obj.get("size", [0.5, 0.5, 0.5])
+                seen = cand_id == primary_anchor_id
+            elif primary_anchor_id in obj_by_id:
+                primary_anchor_obj = obj_by_id[primary_anchor_id]
+                self.fx_anchor_hab = list(primary_anchor_obj["position"])
+            elif FX.on("anchorpos") and self.fx_anchor_hab is not None:
+                primary_anchor_obj = {"id": primary_anchor_id, "name": self.fx_anchor_name or "object", "position": self.fx_anchor_hab, "size": [0.5, 0.5, 0.5]}
             else:
-                self.steps_since_anchor_seen += 1
-                
-            if self.steps_since_anchor_seen > 5:
-                # We haven't seen the anchor in 5 steps. Navigate back to it.
-                self.steps_since_anchor_seen = 0
-                return finalize_step(self.locked_anchor_pos, primary_anchor_id, False, 0.0, {"action_type": "goto_object", "chosen_id": primary_anchor_id, "thought": "Lost sight of anchor for 5 steps. Navigating back to its last known position."})
+                primary_anchor_obj = next((o for o in objects if o["id"] == primary_anchor_id), objects[0])
+            anchor_hab = np.asarray(primary_anchor_obj["position"], dtype=np.float32)
+
+            if FX.on("face") and not seen and self.fx_faced < 2:
+                self.fx_faced += 1
+                return finalize_step(None, primary_anchor_id, False, 0.0, {"action_type": "face", "chosen_id": primary_anchor_id, "face_hab": anchor_hab.tolist(),
+                                     "thought": "Anchor not in the current view; turning to face it before estimating its front."})
+            if seen:
+                self.fx_faced = 0
+
+            spatial_out = (self.cot.spatial(self.blackboard, primary_anchor_obj) if self.cot is not None
+                           else self.spatial.process(self.blackboard, primary_anchor_obj))
+            if not spatial_out.get("ok", False):
+                _apos = pos_habitat_to_normal(anchor_hab)
+                return finalize_step(_apos, primary_anchor_id, False, 0.0, {"action_type": "goto_object", "chosen_id": primary_anchor_id, "thought": "Spatial failed (likely occluded). Moving closer to object."})
+            predicate = spatial_out.get("predicate")
+            directional = predicate in ("front", "behind", "left", "right")
+
+            b_fail = False
+            if FX.on("ver2"):
+                ver = verify_v2(self.verifier, self.blackboard, primary_anchor_obj, spatial_out)
+                self.fx_info.setdefault("verifier", []).append({"step": step_num, **{k: ver.get(k) for k in ("check_a", "check_b", "feedback")}})
+                if ver.get("check_a") == "FAIL" and FX.VER2_A_BAN:
+                    self.fx_banned.add(primary_anchor_id)
+                    self.blackboard.global_history += f"Step {step_num} object check FAIL: {ver.get('feedback')}\n"
+                    _release(f"Verifier object check failed: {ver.get('feedback')}")
+                    return _explore("Verifier rejected the anchor; searching for another instance.")
+                b_fail = directional and ver.get("check_b") == "FAIL"
+                if b_fail:
+                    self.blackboard.global_history += f"Step {step_num} front check FAIL: {ver.get('feedback')}\n"
+            elif not FX.on("bev"):
+                verification = self.verifier.process(self.blackboard)
+                if verification.get("status") == "FAIL":
+                    self.blackboard.global_history += f"Step {step_num} FAIL: {verification.get('feedback')}\n"
+                    b_fail = True
+                    if not FX.on("twoview"):
+                        return finalize_step(None, "", False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": f"Verifier rejected logic: {verification.get('feedback')}"})
+
+            if FX.on("twoview") and directional:
+                split = float(spatial_out.get("front_agreement", 1.0)) < 0.5
+                rec = {"step": step_num, "front_w": FX.front_world(spatial_out), "conf": float(spatial_out.get("front_confidence", 0.5)),
+                       "agreement": spatial_out.get("front_agreement"), "rejected": bool(b_fail or split)}
+                self.fx_info.setdefault("views", []).append(rec)
+                if not rec["rejected"]:
+                    self.fx_views.append(rec)
+                fused, agreed = FX.fuse_views(self.fx_views)
+                if not agreed and self.fx_view_tries < 3:
+                    self.fx_view_tries += 1
+                    vp = FX.next_viewpoint(anchor_hab, agent_pos_hab, self.fx_view_tries)
+                    return finalize_step(pos_habitat_to_normal(vp), primary_anchor_id, False, 0.0, {
+                        "action_type": "goto_object", "chosen_id": primary_anchor_id, "face_hab": anchor_hab.tolist(),
+                        "thought": f"Front estimates: {len(self.fx_views)} accepted, agreed={agreed}; moving to view {self.fx_view_tries + 1} of the anchor."})
+                if fused is None and self.fx_views:
+                    fused = self.fx_views[-1]["front_w"]
+                if fused is not None:
+                    spatial_out = FX.retarget(spatial_out, fused, target_theta_cam, predicate)
+                self.fx_info["fused"] = {"front_w": fused, "agreed": agreed, "n_views": len(self.fx_views)}
+            elif b_fail:
+                return finalize_step(None, "", False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": "Verifier front check failed; looking around."})
+
+            if FX.on("bev") and directional:
+                bev = verify_bev(self.verifier, self.blackboard, getattr(self, "tsdf_planner", None), primary_anchor_obj, spatial_out, objects,
+                                 agent_pos_hab, _parse_q_dist(self.blackboard.question), target_theta_cam, self.out_path, step_num)
+                rec = {"step": step_num, "mode": FX.BEV_MODE, "proposal_front_w": bev["fronts"][0], "fronts_w": bev["fronts"],
+                       "choice_k": bev.get("choice_k"), "confidence": bev.get("confidence"), "reasoning": bev.get("reasoning"),
+                       "error": bev.get("error"), "bev": os.path.basename(bev["bev"]), "order": bev.get("order"), "letter": bev.get("choice_letter"), "applied": False}
+                k = bev.get("choice_k")
+                if FX.BEV_MODE == "override" and bev.get("ok") and k not in (None, 0) and float(bev.get("confidence") or 0) >= FX.BEV_MIN_CONF:
+                    spatial_out = FX.retarget(spatial_out, bev["fronts"][k], target_theta_cam, predicate)
+                    rec["applied"] = True
+                    self.blackboard.global_history += f"Step {step_num}: bird's-eye Verifier moved the front by {k * 90} deg: {bev.get('reasoning', '')[:200]}\n"
+                self.fx_info.setdefault("bev", []).append(rec)
+        else:
+            if not self.locked_anchor_id:
+                if not anchor_in_view:
+                    fid = str(frontiers[0]["id"]) if frontiers else ""
+                    action = "goto_frontier" if fid else "lookaround"
+                    return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": action, "chosen_id": fid, "thought": "Missing anchors. Exploring."})
+
+                # Check primary anchor
+                primary_anchor_id = ground_out["grounded_anchors"][0]["matched_object_id"]
+                if primary_anchor_id == "NONE":
+                     fid = str(frontiers[0]["id"]) if frontiers else ""
+                     return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": "goto_frontier" if fid else "lookaround", "chosen_id": fid, "thought": "Anchor is NONE. Exploring."})
             
-        primary_anchor_obj = next((o for o in objects if o["id"] == primary_anchor_id), objects[0])
+                # Lock the anchor once found
+                self.locked_anchor_id = primary_anchor_id
+                self.locked_anchor_pos = self.sg_sim.get_position_from_id(self.locked_anchor_id)
+                self.steps_since_anchor_seen = 0
+                click.secho(f"[Anchor Locked] ID: {self.locked_anchor_id}", fg="green", bold=True)
+                # After locking, we navigate near it to verify
+                return finalize_step(self.sg_sim.get_position_from_id(self.locked_anchor_id), self.locked_anchor_id, False, 0.0, {"action_type": "goto_object", "chosen_id": self.locked_anchor_id, "thought": "Anchor locked. Navigating to anchor to cross-reference visual with scene graph."})
+            
+            else:
+                primary_anchor_id = self.locked_anchor_id
+                if anchor_in_view and ground_out["grounded_anchors"][0]["matched_object_id"] == self.locked_anchor_id:
+                    self.steps_since_anchor_seen = 0
+                else:
+                    self.steps_since_anchor_seen += 1
+                
+                if self.steps_since_anchor_seen > 5:
+                    # We haven't seen the anchor in 5 steps. Navigate back to it.
+                    self.steps_since_anchor_seen = 0
+                    return finalize_step(self.locked_anchor_pos, primary_anchor_id, False, 0.0, {"action_type": "goto_object", "chosen_id": primary_anchor_id, "thought": "Lost sight of anchor for 5 steps. Navigating back to its last known position."})
+            
+            primary_anchor_obj = next((o for o in objects if o["id"] == primary_anchor_id), objects[0])
 
-        # 4. Agent 3: Spatial Geometry
-        spatial_out = self.spatial.process(self.blackboard, primary_anchor_obj)
-        if not spatial_out.get("ok", False):
-            return finalize_step(self.sg_sim.get_position_from_id(primary_anchor_id), primary_anchor_id, False, 0.0, {"action_type": "goto_object", "chosen_id": primary_anchor_id, "thought": "Spatial failed (likely occluded). Moving closer to object."})
+            # 4. Agent 3: Spatial Geometry
+            spatial_out = (self.cot.spatial(self.blackboard, primary_anchor_obj) if self.cot is not None
+                           else self.spatial.process(self.blackboard, primary_anchor_obj))
+            if not spatial_out.get("ok", False):
+                # the locked anchor node can be merged away by Hydra between steps -> fall back to its cached position
+                try: _apos = self.sg_sim.get_position_from_id(primary_anchor_id)
+                except KeyError: _apos = getattr(self, "locked_anchor_pos", None) if getattr(self, "locked_anchor_pos", None) is not None else primary_anchor_obj.get("position")
+                return finalize_step(_apos, primary_anchor_id, False, 0.0, {"action_type": "goto_object", "chosen_id": primary_anchor_id, "thought": "Spatial failed (likely occluded). Moving closer to object."})
 
-        # 5. Agent 4: Verify
-        verification = self.verifier.process(self.blackboard)
-        if verification.get("status") == "FAIL":
-            self.blackboard.global_history += f"Step {step_num} FAIL: {verification.get('feedback')}\n"
-            fid = str(frontiers[0]["id"]) if frontiers else ""
-            return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": f"Verifier rejected logic: {verification.get('feedback')}"})
+            # 5. Agent 4: Verify
+            verification = self.verifier.process(self.blackboard)
+            if verification.get("status") == "FAIL":
+                self.blackboard.global_history += f"Step {step_num} FAIL: {verification.get('feedback')}\n"
+                fid = str(frontiers[0]["id"]) if frontiers else ""
+                return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": f"Verifier rejected logic: {verification.get('feedback')}"})
 
         # (QA Agent call has been moved to the MCQ Fast Path above)
 
@@ -270,6 +628,39 @@ class MultiAgentMSPPlanner:
         # =====================================================================
         dist_m = _parse_q_dist(self.blackboard.question)
         anchor_pos = np.asarray(primary_anchor_obj["position"], dtype=np.float32)
+        # MAPG_FIXES=orient: a specialist orientation model checks the Spatial Agent's front on the same image and
+        # replaces it when they differ by more than MAPG_ORIENT_DEG (src/multi_agent/orient.py).
+        if FX.on("orient") and spatial_out.get("predicate") in ("front", "behind", "left", "right") and "agent_yaw" in spatial_out:
+            _rec = {"step": step_num, "front_w": FX.front_world(spatial_out), "applied": False}
+            try:
+                from src.multi_agent.orient import front_world as _oa_front
+                _o = _oa_front(self.blackboard.current_image_path, anchor_pos, agent_pos_hab, agent_yaw_rad)
+            except Exception as _e:
+                _o = None
+                click.secho(f"[orient] {_e!r}", fg="red")
+            if _o is not None:
+                _rec.update(orient_w=_o["front_w"], conf=round(_o["conf"], 3), az=round(_o["az"], 1),
+                            diff_deg=round(math.degrees(abs(wrap(_o["front_w"] - _rec["front_w"]))), 1))
+                if _rec["diff_deg"] > FX.ORIENT_DEG:
+                    spatial_out = FX.retarget(spatial_out, _o["front_w"], target_theta_cam, spatial_out.get("predicate"))
+                    _rec["applied"] = True
+                click.secho(f"[orient] VLM front vs Orient differ {_rec['diff_deg']} deg -> {'Orient' if _rec['applied'] else 'keep VLM'}", fg="cyan")
+            self.fx_info.setdefault("orient", []).append(_rec)
+        # MAPG_FIXES=axis: Manhattan prior. Rooms and the furniture in them are built square to the walls, so the front is
+        # snapped to the nearest axis of the dominant wall orientation of the robot's own map around the anchor.
+        if FX.on("axis") and spatial_out.get("predicate") in ("front", "behind", "left", "right") and "agent_yaw" in spatial_out:
+            try:
+                _ax, _R = dominant_axis(getattr(self, "tsdf_planner", None), anchor_pos)
+            except Exception as _e:
+                _ax, _R = None, 0.0
+                click.secho(f"[axis] {_e!r}", fg="red")
+            _rec = {"step": step_num, "axis_w": _ax, "R": round(float(_R), 3), "front_w": FX.front_world(spatial_out), "applied": False}
+            if _ax is not None and _R >= FX.AXIS_MIN_R:
+                _s = FX.snap_to_axis(_rec["front_w"], _ax)
+                if abs(wrap(_s - _rec["front_w"])) <= math.radians(FX.AXIS_DEG):
+                    spatial_out = FX.retarget(spatial_out, _s, target_theta_cam, spatial_out.get("predicate"))
+                    _rec.update(applied=True, snapped_w=_s)
+            self.fx_info.setdefault("axis", []).append(_rec)
         
         msp_objects, msp_frontiers = self.msp_engine.score_candidates(
             objects=objects,
@@ -291,6 +682,58 @@ class MultiAgentMSPPlanner:
             use_map=True
         )
         point_xyz = np.asarray(point_estimate["xyz_chosen_hab"], dtype=np.float32)
+
+        # Multi-anchor product of experts (final method, on by default; MAPG_MULTI_ANCHOR=0 reproduces the single-anchor runs):
+        # one kernel set per grounded anchor, goal = mode of the product (src/multi_agent/compose.py).
+        multi_anchor_info = None
+        import os as _os
+        if _os.environ.get("MAPG_MULTI_ANCHOR", "1") == "1":
+            try:
+                from src.multi_agent.compose import build_clauses, compose_mode
+                pos_by_id = {o["id"]: o["position"] for o in objects}
+                orch_anchors = orch_out.get("anchors") or []
+                from src.multi_agent.compose import distinct_instances
+                ga = [g for g in (ground_out.get("grounded_anchors") or []) if g.get("matched_object_id") not in (None, "NONE")]
+                ga = distinct_instances(ga, objects, primary_anchor_id)  # same object matched twice -> nearest other instance
+                extra = [g for g in ga if g["matched_object_id"] != primary_anchor_id and g["matched_object_id"] in pos_by_id]
+                if FX.on("oneanchor") and len(orch_out.get("anchors") or []) <= 1 and str(orch_out.get("composition_logic", "")).lower() != "between":
+                    if extra:
+                        self.fx_info.setdefault("oneanchor_dropped", []).append([g["matched_object_id"] for g in extra])
+                    extra = []
+
+                def _metric(label):
+                    for a in orch_anchors:
+                        if isinstance(a, dict) and a.get("label") == label:
+                            return a.get("metric")
+                    return None
+                anchors = [{"pos": anchor_pos.tolist(), "metric": None}] + [
+                    {"pos": pos_by_id[g["matched_object_id"]], "metric": _metric(g.get("anchor_label"))} for g in extra[:5]]
+                logic = str(orch_out.get("composition_logic", "") or "")
+                ga_ok = [g for g in ga if g["matched_object_id"] in pos_by_id]
+                if logic.lower() == "between" and len(ga_ok) >= 2 and primary_anchor_id not in {g["matched_object_id"] for g in ga_ok}:
+                    # "between": the anchors are exactly the objects the question names. The locked primary anchor (the first
+                    # object the robot walked to) is not one of them here, so it must not be added as an extra clause.
+                    anchors = [{"pos": pos_by_id[g["matched_object_id"]], "metric": _metric(g.get("anchor_label"))} for g in ga_ok[:6]]
+                vertical = spatial_out.get("predicate") in ("above", "below")
+                if not vertical:
+                    # With the switch on, every horizontal goal (1 clause or several) goes through the same composition:
+                    # free-space mask from the robot's own map + a satisfaction score for the chosen point.
+                    btw = logic.lower() == "between" and len(anchors) >= 2
+                    clauses = build_clauses(logic if btw else "compound", anchors, None if btw else float(spatial_out["theta"]), float(dist_m),
+                                            primary_kappa=float(point_estimate.get("kappa_used", 20.0)),
+                                            primary_sigma=float(point_estimate.get("sigma_m_used", 0.15)))
+                    # Free-space mask OFF by default (user decision 5 Nov 2026): the goal represents the person's intent;
+                    # reachability is the motion planner's job. MAPG_FREE_MASK=1 re-enables it for experiments.
+                    free = self._free_space_balls() if _os.environ.get("MAPG_FREE_MASK", "0") == "1" else []
+                    xyz, info = compose_mode(clauses, y=float(point_xyz[1]), free_balls=free)
+                    multi_anchor_info = {"logic": logic, "n_clauses": len(clauses),
+                                         "anchor_ids": [primary_anchor_id] + [g["matched_object_id"] for g in extra[:5]],
+                                         "clauses": clauses, "single_anchor_point": point_xyz.tolist(), "n_free_balls": len(free), **info}
+                    point_xyz = np.asarray(xyz, dtype=np.float32)
+                    click.secho(f"[MSP] composed ({logic}, {len(clauses)} clauses, mask={info['free_space_mask']}) -> "
+                                f"{np.round(point_xyz, 2).tolist()} satisfaction={info['satisfaction']['overall']}", fg="cyan")
+            except Exception as e:  # never let the optional path break an episode
+                click.secho(f"[MSP] multi-anchor composition failed, keeping single-anchor point: {e!r}", fg="red")
 
         # Extract the continuous PDF parameters from the shared debug trace 
         # (All candidates share the same anchor-centric pdf params)
@@ -396,7 +839,9 @@ class MultiAgentMSPPlanner:
                  "thought": thought,
                  "pdf_params": extracted_pdf_params,
                  "target_location": point_xyz.tolist(),
-                 "top_k_objects": top_k_objects
+                 "top_k_objects": top_k_objects,
+                 **({"multi_anchor": multi_anchor_info} if multi_anchor_info else {}),
+                 **({"fixes": self.fx_info} if self.fx_info else {})
              })
              
         is_location_target = any(w in orch_out.get("target_entity", "").lower() for w in ["location", "region", "point", "place", "area"])

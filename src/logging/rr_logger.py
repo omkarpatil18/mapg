@@ -1,3 +1,4 @@
+import os
 import rerun as rr
 import rerun.blueprint as rrb
 import numpy as np
@@ -9,7 +10,8 @@ class RRLogger:
 
         self._timeline = "vlm_plan_logging"
         rr.init(self._timeline)
-        rr.save(full_output_path)
+        # MAPG_NO_RRD=1: discard the ~45 MB/episode debug recording (rerun stays initialised so blueprint calls work)
+        rr.save("/dev/null" if os.environ.get("MAPG_NO_RRD", "0") == "1" else full_output_path)
 
         self.primary_camera_entity = "world/camera"
 

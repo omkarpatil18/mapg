@@ -1,6 +1,7 @@
 import os
 import json
 import math
+from src.multi_agent.geometry import camera_theta_to_world
 import base64
 import mimetypes
 import google.generativeai as genai
@@ -96,8 +97,8 @@ class SpatialAgent:
             
             # Convert camera theta to world theta
             theta_cam = float(d["theta_radians"])
-            two_pi = 2.0 * math.pi
-            theta_world = (blackboard.agent_yaw_rad + theta_cam) % two_pi
+            # camera -> world (Habitat heading); see src/multi_agent/geometry.py
+            theta_world = camera_theta_to_world(theta_cam, blackboard.agent_yaw_rad)
             
             out = {
                 "ok": True,

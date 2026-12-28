@@ -25,8 +25,11 @@ def combined_pdf(x, y, z, params, verbose: bool = False):
     # Predicate (approx. von Mises–Fisher using spherical angles)
     dx = x - x0; dy = y - y0; dz = z - z0
     r_nonzero = np.maximum(r, 1e-6)
-    theta = np.arctan2(dy, dx)           # [-pi, pi]
-    phi   = np.arccos(dz / r_nonzero)    # [0, pi]
+    # Habitat is y-up: azimuth in the x/z plane, elevation from +y. Must match the sampler in
+    # MSPEngineSmart.estimate_point_from_pdf (dir = [cos(theta) sin(phi), cos(phi), sin(theta) sin(phi)]).
+    # Until Oct 2026 this used the z-up form (atan2(dy,dx), acos(dz/r)), which bent the arg-max ~30 deg toward +x.
+    theta = np.arctan2(dz, dx)           # [-pi, pi]
+    phi   = np.arccos(np.clip(dy / r_nonzero, -1.0, 1.0))    # [0, pi]
     exponent_spatial = kappa * (
         np.sin(phi0)*np.sin(phi)*np.cos(theta - theta0) + np.cos(phi0)*np.cos(phi)
     )
@@ -55,8 +58,8 @@ def combined_logpdf(x, y, z, params, verbose: bool = False):
     # Directional kernel (approx. vMF in spherical coords)
     dx = x - x0; dy = y - y0; dz = z - z0
     r_nonzero = np.maximum(r, 1e-6)
-    theta = np.arctan2(dy, dx)
-    phi   = np.arccos(dz / r_nonzero)
+    theta = np.arctan2(dz, dx)           # y-up frame, see combined_pdf
+    phi   = np.arccos(np.clip(dy / r_nonzero, -1.0, 1.0))
     exponent_spatial = kappa * (
         np.sin(phi0)*np.sin(phi)*np.cos(theta - theta0) + np.cos(phi0)*np.cos(phi)
     )

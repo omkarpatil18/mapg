@@ -6,6 +6,7 @@ from typing import Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 from src.multi_agent.blackboard import Blackboard
+from src.multi_agent.claude_client import make_claude_client
 
 class QaOutput(BaseModel):
     prior_hypothesis: str = Field(description="Based on the question, formulate a prior hypothesis of what the expected answer or target location should be.")
@@ -18,10 +19,9 @@ class QaOutput(BaseModel):
 
 class ClaudeQaAgent:
     def __init__(self, model_name="claude-opus-4-6"):
-        if "CLAUDE_API_KEY" not in os.environ:
-            raise RuntimeError("CLAUDE_API_KEY must be set in the environment.")
         self.model_name = model_name
-        self.client = anthropic.Anthropic(api_key=os.environ["CLAUDE_API_KEY"])
+        # Anthropic SDK with CLAUDE_API_KEY, or the local `claude` CLI on a subscription (see claude_client.py)
+        self.client = make_claude_client()
 
     def process(self, blackboard: Blackboard) -> Dict[str, Any]:
         frontier_ids = [str(f.get("id")) for f in blackboard.available_frontiers]

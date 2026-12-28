@@ -296,6 +296,11 @@ class HabitatInterface:
             object_to_cat_map = {c.id: c.category.index() for c in self._sim.semantic_scene.objects}
 
             category_map = np.array(list(object_to_cat_map.values()))
+            # Some HM3D scenes (e.g. 00537-oahi4u45xMf) render instance ids >= the object count; np.take(mode="raise")
+            # then crashes. Pad with 0 (unknown) so those pixels are unlabeled; scenes whose ids fit are unchanged.
+            max_sid = max([int(o.semantic_id) for o in self._sim.semantic_scene.objects] + [len(category_map) - 1])
+            pad_to = max(max_sid + 1, len(category_map)) + 1024
+            category_map = np.concatenate([category_map, np.zeros(pad_to - len(category_map), dtype=category_map.dtype)])
             self._labelmap = hydra.LabelConverter(category_map) # instance idx to category idx
 
             name_mapping = {}

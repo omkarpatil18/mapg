@@ -27,7 +27,27 @@ def _label_space_dirs() -> list[Path]:
     ]
 
 
+def write_per_scene_label_space(names, out_dir) -> Path:
+    """HM3D category indices are per scene (0..n-1, n ~ 100-170). The fixed hm3d label space only keeps 1..91 as
+    objects and treats 14 / 16 as surface / invalid, so in each scene the categories that land on index > 91, 14
+    or 16 (e.g. fridge 131, bathtub 103, fireplace 98) never become scene-graph objects. This writes a label space
+    for THIS scene: 'unknown' -> invalid, 'floor' -> surface places, every other category -> object."""
+    low = [str(n).strip().lower() for n in names]
+    invalid = [i for i, n in enumerate(low) if n in ("unknown", "void", "")] or [0]
+    floor = [i for i, n in enumerate(low) if n == "floor"]
+    objects = [i for i in range(len(names)) if i not in invalid and i not in floor]
+    ls = {"total_semantic_labels": len(names), "dynamic_labels": [], "invalid_labels": invalid,
+          "object_labels": objects, "surface_places_labels": floor or invalid[:1],
+          "label_names": [{"label": i, "name": str(n)} for i, n in enumerate(names)]}
+    out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "scene_label_space.yaml"
+    path.write_text(yaml.safe_dump(ls, sort_keys=False))
+    return path
+
+
 def _resolve_label_space_path(labelspace_name: str) -> Path | None:
+    if labelspace_name and str(labelspace_name).endswith(".yaml") and Path(labelspace_name).exists():
+        return Path(labelspace_name)
     filename = f"{labelspace_name}_label_space.yaml"
     for base_dir in _label_space_dirs():
         candidate = base_dir / filename
@@ -94,10 +114,14 @@ def load_configs(
 
 def initialize_hydra_pipeline(cfg, habitat_data, output_path):
     hydra.set_glog_level(cfg.glog_level, cfg.verbosity)
-    configs = load_configs("habitat", labelspace_name=cfg.label_space)
+    label_space = cfg.label_space
+    if bool(cfg.get("per_scene_label_space", False)) and habitat_data.cfg.use_semantic_data and output_path:
+        label_space = str(write_per_scene_label_space(habitat_data.colormap.names, Path(output_path) / "label_space"))
+        click.secho(f"[hydra] per-scene label space: {len(habitat_data.colormap.names)} categories -> {label_space}", fg="cyan")
+    configs = load_configs("habitat", labelspace_name=label_space)
     if not configs:
         click.secho(
-            f"Invalid config: dataset 'habitat' and label space '{cfg.label_space}'",
+            f"Invalid config: dataset 'habitat' and label space '{label_space}'",
             fg="red",
         )
         return

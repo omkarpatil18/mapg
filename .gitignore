@@ -72,3 +72,11 @@ datasets/
 # ignore experiment outputs
 spatial_experiment/*.zip
 *.zip
+
+# run artefacts (local only)
+/*.log
+src/outputs_*/
+src/_crashed_attempts/
+
+# MAPG-Bench run outputs (scripts/mapg_bench/run.sh)
+results/

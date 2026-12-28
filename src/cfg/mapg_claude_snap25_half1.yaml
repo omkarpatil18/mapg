@@ -1,0 +1,110 @@
+# MAPG Claude Opus 4.6 with the 25-deg world-axis snap (run with MAPG_AXIS_SNAP_DEG=25), half 1, per-scene label space on all rows, Nov 4 2026.
+seed: 42
+exp_name: msp${vlm.msp_nobnn.mode}
+output_path: outputs_mapg_claude_opus46_snap25_half1/${exp_name}
+results_filename: results_${vlm.msp_nobnn.mode}
+gpu: 0
+sim_gpu: 0
+
+data:
+  question_data_path: '/datasets/explore-eqa/mapg_bench_final/half1_rows00-48/questions_half1.csv'
+  init_pose_data_path: '/datasets/explore-eqa/mapg_bench_final/half1_rows00-48/scene_init_poses_half1.csv'
+  semantic_annot_data_path: '/datasets/hm3d/train'
+  scene_data_path: '/datasets/hm3d/train'
+  explore_eqa_dataset_enrich_labels: 'cfg/explore_eqa_dataset_enrich_labels.yaml'
+  use_semantic_data: True
+
+logging:
+  output_parent_dir: results
+  save_obs: true
+  save_freq: 10
+
+scene_graph_sim:
+  save_image: ${vlm.use_image}
+  frontier_obj_thresh: 2.0
+  enrich_rooms: True
+  enrich_frontiers: True
+  enrich_objects: False
+  include_regions: False
+  no_scene_graph: False
+  key_frame_selection:
+    use_clip_for_images: False
+    use_siglip_for_images: True
+    topk: 2
+    visualize_best_image: False
+    choose_final_image: True
+  img_subsample_freq: 2
+
+vlm:
+  name: "gemini"
+  use_image: True
+  use_done_action: False
+  early_exit: True
+  add_history: False
+  answer_mode: "msp_point"
+
+  msp_nobnn:
+    agent_providers: {orchestrator: claude, grounding: claude, spatial: claude, verifier: claude, logical: claude, qa: claude}
+    mode: "where"          # "which" or "where"
+    top_k: 5
+    confidence_threshold: 0.80
+
+    semantic_mode: "neutral"   # "neutral" or "candidate"
+    sigma_s_scale: 0.50        # used only if semantic_mode=candidate
+    sigma_m_scale: 0.30
+
+    where_top_frac: 0.02
+    region_grid:
+      half_extent_x: 3.0
+      half_extent_y: 1.5
+      half_extent_z: 3.0
+      resolution: 28
+      slice_dy: 0.25
+
+planner:
+  max_step_room_size_ratio: 3
+  break_at_done: True
+
+habitat:
+  scene_type: 'hm3d'
+  dataset_type: 'train'
+  sim_gpu: ${sim_gpu}
+  inflation_radius: 0.25
+  img_width: 640
+  img_height: 480
+  camera_height: 1.5
+  camera_tilt_deg: -30
+  agent_z_offset: 0.
+  hfov: 120
+  z_offset: 0
+  use_semantic_data: ${data.use_semantic_data}
+
+hydra:
+  glog_level: 0
+  verbosity: 0
+  label_space: 'hm3d'
+  per_scene_label_space: true   # every HM3D category of the scene can become an object (hydra_utils.write_per_scene_label_space)
+  config_verbosity: 0
+
+frontier_mapping:
+  tsdf_grid_size: 0.1
+  init_clearance: 0.5
+  img_width: ${habitat.img_width}
+  img_height: ${habitat.img_height}
+  margin_w_ratio: 0.25
+  margin_h_ratio: 0.3
+  height_offset: 0.2
+  range_height: [-0.2, 0.2]
+  visual_prompt:
+    cluster_threshold: 1.0
+    num_clusters: 10
+    num_prompt_points: 3
+    num_max_unoccupied: 300
+    min_points_for_clustering: 3
+    point_min_dist: 1
+    point_max_dist: 10
+    cam_offset: 0.6
+    min_num_prompt_points: 2
+    circle_radius: 18
+    frontier_min_neighbors: 2
+    frontier_max_neighbors: 3

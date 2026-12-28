@@ -7,6 +7,7 @@ from typing import Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 from src.multi_agent.blackboard import Blackboard
+from src.multi_agent.claude_client import make_claude_client
 
 def encode_image(image_path: str) -> str:
     with open(image_path, "rb") as f:
@@ -19,10 +20,9 @@ class VerifierOutput(BaseModel):
 
 class ClaudeVerifierAgent:
     def __init__(self, model_name="claude-opus-4-6"):
-        if "CLAUDE_API_KEY" not in os.environ:
-            raise RuntimeError("CLAUDE_API_KEY must be set in the environment.")
         self.model_name = model_name
-        self.client = anthropic.Anthropic(api_key=os.environ["CLAUDE_API_KEY"])
+        # Anthropic SDK with CLAUDE_API_KEY, or the local `claude` CLI on a subscription (see claude_client.py)
+        self.client = make_claude_client()
 
     def process(self, blackboard: Blackboard) -> Dict[str, Any]:
         sys_prompt = f"""
@@ -83,3 +83,43 @@ class ClaudeVerifierAgent:
             return parsed
         except Exception as e:
             return {"status": "PASS", "feedback": f"Verifier error (Claude), defaulting to pass: {e}", "reasoning": ""}
+
+
+V2_SYS = """You are the Verifier of a robot that grounds spatial queries. Make two checks and output exactly ONE JSON object:
+{"check_a_reasoning": str, "check_a": "PASS"|"FAIL", "check_b_reasoning": str, "check_b": "PASS"|"FAIL", "feedback": str}
+Check A (object): is the object the robot grounded an instance of the object the query names, including any modifier
+(colour, "the one near the door", ...)? Synonyms are fine (sofa/couch). FAIL only if it is a different kind of object or clearly the wrong instance.
+Check B (front): look at the image. Does the stated FRONT direction of the object match the side its user faces (where a person sits,
+stands or looks while using it)? FAIL only if the image clearly shows the front faces a different way; say which way in 'feedback'.
+You do not check distances or any computed numbers."""
+
+PRED_WORDS = {"front": "in front of", "behind": "behind", "left": "to the object's own left of", "right": "to the object's own right of"}
+
+
+def verify_v2(agent, blackboard: Blackboard, anchor_obj: Dict[str, Any], spatial_out: Dict[str, Any]) -> Dict[str, Any]:
+    """MAPG_FIXES=ver2: two checks with the front in words (Swagat's changes 4 and 5). No default PASS: on an API or
+    parse error the result is {'status': 'ERROR'} and the planner proceeds without a verdict."""
+    from src.multi_agent.geometry import bearing_words
+    name = anchor_obj.get("name", "object")
+    prompt = (f"Query: \"{blackboard.question}\"\nGrounded object: {name}\n"
+              f"Stated front direction of the {name}, in this image: its front faces {bearing_words(float(spatial_out['theta_front_cam']))} "
+              f"(coarse: {spatial_out.get('front_direction')}).\n"
+              f"The goal will be placed {PRED_WORDS.get(spatial_out.get('predicate'), spatial_out.get('predicate'))} the object, in the object's own frame.\n"
+              f"What the Spatial Agent says the object is for: {spatial_out.get('used_for', '')}")
+    img = os.path.join(os.path.dirname(blackboard.current_image_path or ""), "current_img.png")
+    if not os.path.exists(img):
+        img = blackboard.current_image_path
+    content = [{"type": "text", "text": prompt}]
+    if img and os.path.exists(img):
+        content.append({"type": "image", "source": {"type": "base64", "media_type": mimetypes.guess_type(img)[0] or "image/png", "data": encode_image(img)}})
+    try:
+        r = agent.client.messages.create(model=agent.model_name, max_tokens=2048, system=V2_SYS, messages=[{"role": "user", "content": content}])
+        text = r.content[0].text.strip()
+        parsed = json.loads(text[text.find("{"): text.rfind("}") + 1])
+        a, b = str(parsed.get("check_a", "PASS")).upper(), str(parsed.get("check_b", "PASS")).upper()
+        out = {"status": "FAIL" if "FAIL" in (a, b) else "PASS", "check_a": a, "check_b": b, "feedback": str(parsed.get("feedback", "")),
+               "reasoning": f"A: {parsed.get('check_a_reasoning', '')} | B: {parsed.get('check_b_reasoning', '')}"}
+    except Exception as e:
+        out = {"status": "ERROR", "check_a": "ERROR", "check_b": "ERROR", "feedback": f"verifier error: {e}", "reasoning": ""}
+    blackboard.append_event("Verifier(Claude)", "CritiqueV2", out, out["status"])
+    return out

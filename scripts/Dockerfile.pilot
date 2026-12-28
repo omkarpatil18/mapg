@@ -1,0 +1,8 @@
+# Same Habitat/Hydra image as the paper runs; only makes /root traversable so the container can run as the
+# host user (nothing in the mounted $HOME ends up root-owned) while still using the conda env under /root.
+ARG BASE=grapheqa_habitat_swagat:20250909-2330
+FROM ${BASE}
+RUN chmod 755 /root /root/.cache /root/.cache/huggingface /root/.cache/huggingface/hub && \
+    find /root/.cache/huggingface/hub -type d -exec chmod o+rx {} + && \
+    find /root/.cache/huggingface/hub -type f -exec chmod o+r {} + && \
+    ls -ld /root /catkin_ws /catkin_ws/devel/setup.bash

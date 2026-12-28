@@ -1,6 +1,7 @@
 import os
 import json
 import math
+from src.multi_agent.geometry import camera_theta_to_world
 import base64
 import mimetypes
 from typing import Dict, Any
@@ -101,8 +102,8 @@ class AlibabaSpatialAgent:
             
             # Convert camera theta to world theta
             theta_cam = float(parsed["theta_radians"])
-            two_pi = 2.0 * math.pi
-            theta_world = (blackboard.agent_yaw_rad + theta_cam) % two_pi
+            # camera -> world (Habitat heading); see src/multi_agent/geometry.py
+            theta_world = camera_theta_to_world(theta_cam, blackboard.agent_yaw_rad)
             
             q_lower = blackboard.question.lower()
             if "above" in q_lower:

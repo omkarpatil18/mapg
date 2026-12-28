@@ -45,8 +45,12 @@ with open(SEM_LIST) as f:
 def scene_has_semantics(scene_id: str) -> bool:
     return scene_id in _semantic_ok
 
+from src.utils.bench_spawn import spawn_for
+
 def load_init_poses_csv(init_pose_path: str):
     out = {}
+    if not init_pose_path or not os.path.exists(init_pose_path):
+        return out  # MAPG-Bench release files carry the spawn in every question row (src/utils/bench_spawn.py)
     with open(init_pose_path, "r") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -66,16 +70,30 @@ def load_questions_msp_csv(qpath: str):
     return data
 
 def _warmup_like_eqa(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, output_path, segmenter=None, save_image=True, num_yaws=8):
+    """360-degree look-around in place: num_yaws headings, then back to the start heading.
+    Fixed 6 Nov 2026: run() was called positionally in the wrong argument order (every call raised and was swallowed as a
+    "non-fatal render error", so no look-around ever happened) and the yaw was passed in degrees to a radians API."""
     agent = habitat_data._sim.get_agent(0)
-    pos = agent.get_state().position
-    yaw0_deg = np.degrees(float(habitat_data.get_heading_angle()))
-    for k in range(num_yaws):
-        yaw_deg = yaw0_deg + (360.0 * k / num_yaws)
-        poses = habitat_data.get_init_poses_eqa(np.array(pos), float(yaw_deg), 0.0)
+    pos = np.array(agent.get_state().position)
+    yaw0 = float(habitat_data.get_heading_angle())                       # radians
+    yaws = [yaw0 + 2.0 * np.pi * k / num_yaws for k in range(1, num_yaws)] + [yaw0]
+    for yaw in yaws:
+        poses = habitat_data.get_init_poses_eqa(pos, yaw, 0.0)          # angle in radians, like the spawn call
         try:
-            run(pipeline, habitat_data, poses, output_path, rr_logger, tsdf_planner, sg_sim, save_image, segmenter)
+            run(pipeline, habitat_data, poses, segmenter=segmenter, output_path=output_path, rr_logger=rr_logger,
+                sg_sim=sg_sim, tsdf_planner=tsdf_planner, save_image=save_image)
         except Exception as e:
             click.secho(f"[warmup] non-fatal render error: {e}", fg="yellow")
+
+def _face_point(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, output_path, face_hab, segmenter=None, save_image=True):
+    """MAPG_FIXES face/twoview: turn in place so the camera looks at face_hab (Habitat frame) and render that view."""
+    from src.multi_agent.fixes import heading_to_face
+    pos = np.array(habitat_data._sim.get_agent(0).get_state().position, dtype=np.float32)
+    poses = habitat_data.get_init_poses_eqa(pos, heading_to_face(pos, face_hab), 0.0)
+    try:
+        run(pipeline, habitat_data, poses, output_path=output_path, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, save_image=save_image, segmenter=segmenter)
+    except Exception as e:
+        click.secho(f"[face] non-fatal render error: {e}", fg="yellow")
 
 def _ensure_scenegraph_initialized(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, output_path, segmenter=None):
     need = (not hasattr(sg_sim, "filtered_netx_graph") or sg_sim.filtered_netx_graph is None or not hasattr(sg_sim, "curr_agent_id"))
@@ -84,8 +102,8 @@ def _ensure_scenegraph_initialized(pipeline, habitat_data, rr_logger, tsdf_plann
     click.secho("[init] SG not ready after warm-up; forcing one more tick…", fg="yellow")
     agent = habitat_data._sim.get_agent(0)
     pos = np.array(agent.get_state().position, dtype=np.float32)
-    yaw_deg = np.degrees(float(habitat_data.get_heading_angle()))
-    poses = habitat_data.get_init_poses_eqa(pos, float(yaw_deg), 0.0)
+    yaw = float(habitat_data.get_heading_angle())                        # radians (was degrees, fixed 6 Nov 2026)
+    poses = habitat_data.get_init_poses_eqa(pos, yaw, 0.0)
     try:
         run(pipeline, habitat_data, poses[:2] if len(poses) > 2 else poses, output_path=output_path, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, save_image=True, segmenter=segmenter)
     except Exception as e:
@@ -172,7 +190,7 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
     else:
         qpath = cfg.data.question_data_path
         questions_data = load_questions_msp_csv(qpath)
-        init_pose_data = load_init_poses_csv(cfg.data.init_pose_data_path)
+        init_pose_data = load_init_poses_csv(_cfg_get(cfg.data, "init_pose_data_path", ""))
 
     output_path = Path(__file__).resolve().parent.parent / cfg.output_path
     os.makedirs(str(output_path), exist_ok=True)
@@ -189,6 +207,11 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
     pre_answer_conf_thresh = float(_cfg_get(cfg.vlm, "pre_answer_conf_thresh", 0.85))
     pre_answer_max_extra_steps = int(_cfg_get(cfg.vlm, "pre_answer_max_extra_steps", 1))
     pre_answer_lookaround_yaws = int(_cfg_get(cfg.vlm, "pre_answer_lookaround_yaws", 8))
+    if os.environ.get("MAPG_ABLATION", "") == "single":
+        # single chain-of-thought ablation: the agent makes every move itself (explore / go to object / look around /
+        # answer) within --max_steps; MAPG's anchor warm-up loop, room look-around and pre-answer approach are off.
+        anchor_warmup_steps, room_warmup_lookaround, pre_answer_approach = 0, False, False
+        click.secho(f"[Ablation] single CoT agent, {num_steps} steps, no MAPG control logic", fg="magenta", bold=True)
 
     run_name = getattr(cfg, "exp_name", "multi_agent_run")
     wandb_run = init_wandb_run(cfg, run_name=run_name)
@@ -199,8 +222,9 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
     episode_traces_rows = []
 
     try:
+        only_rows = set(int(x) for x in (_cfg_get(cfg.data, "only_rows", None) or []))  # optional subset rerun
         for question_ind in tqdm(range(len(questions_data))):
-            if question_ind < skip:
+            if question_ind < skip or (only_rows and question_ind not in only_rows):
                 continue
             q = questions_data[question_ind]
             scene, floor = q["scene"], str(q["floor"])
@@ -218,7 +242,8 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
             pipeline = initialize_hydra_pipeline(cfg.hydra, habitat_data, question_path)
             rr_logger = RRLogger(question_path)
 
-            init_pts = init_pose_data[f"{scene}_{floor}"]["init_pts"]
+            spawn = spawn_for(q, init_pose_data, f"{scene}_{floor}")
+            init_pts = spawn["init_pts"]
             tsdf_bnds, _ = get_scene_bnds(habitat_data.pathfinder, pos_habitat_to_normal(init_pts)[-1])
             cam_intr = get_cam_intr(cfg.habitat.hfov, cfg.habitat.img_height, cfg.habitat.img_width)
 
@@ -226,7 +251,7 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
 
             sg_sim = SceneGraphSim(cfg, question_path, pipeline, rr_logger, device=device, clean_ques_ans=" ", enrich_object_labels=" ")
 
-            poses = habitat_data.get_init_poses_eqa(init_pts, init_pose_data[f"{scene}_{floor}"]["init_angle"], 0.0)
+            poses = habitat_data.get_init_poses_eqa(init_pts, spawn["init_angle"], 0.0)
             run(pipeline, habitat_data, poses, output_path=question_path, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, save_image=cfg.vlm.use_image, segmenter=segmenter)
 
             _warmup_like_eqa(pipeline=pipeline, habitat_data=habitat_data, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, output_path=question_path, segmenter=segmenter, save_image=cfg.vlm.use_image, num_yaws=pre_answer_lookaround_yaws)
@@ -254,6 +279,7 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
                 anchor_front_yaw_world=float(q["ann_yaw_rad"]) if q.get("ann_yaw_rad", None) not in [None, ""] else None,
                 choices=q.get("choices", []),
             )
+            vlm_planner.tsdf_planner = tsdf_planner   # the robot's own occupancy map, for the bird's-eye Verifier (MAPG_FIXES=bev)
 
             succ = False
             traj_length = 0.0
@@ -271,7 +297,7 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
                     agent_pos_hab=np.array(agent_st.position),
                 )
                 ep_steps += 1
-                ep_vlm_calls += 4 # 4 Agents run per step
+                ep_vlm_calls += (1 if os.environ.get('MAPG_ABLATION', '') == 'single' else 4) # 4 Agents run per step
 
                 action_type = extra.get("action_type", "goto_frontier")
                 
@@ -294,6 +320,9 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
 
                 ok, dlen = _nav_and_run_to_hab_target(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, question_path, end_hab, segmenter, cfg.vlm.use_image)
                 if ok: traj_length += dlen
+                if extra.get("look_after"):
+                    # group search: look around where the planner sent the robot (next to a named object)
+                    _warmup_like_eqa(pipeline=pipeline, habitat_data=habitat_data, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, output_path=question_path, segmenter=segmenter, save_image=cfg.vlm.use_image, num_yaws=pre_answer_lookaround_yaws)
 
             if anchor_found and room_warmup_lookaround:
                 click.secho("[warmup] anchor found -> performing close-range lookaround to enrich objects", fg="cyan")
@@ -307,7 +336,7 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
                     agent_pos_hab=np.array(agent_st.position),
                 )
                 ep_steps += 1
-                ep_vlm_calls += 4
+                ep_vlm_calls += (1 if os.environ.get('MAPG_ABLATION', '') == 'single' else 4)
 
                 action_type = extra.get("action_type", "goto_frontier")
                 chosen_id = str(extra.get("chosen_id", "")).strip()
@@ -339,7 +368,7 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
                                 agent_pos_hab=np.array(agent_st3.position),
                             )
                             ep_steps += 1
-                            ep_vlm_calls += 4
+                            ep_vlm_calls += (1 if os.environ.get('MAPG_ABLATION', '') == 'single' else 4)
 
                             if extra2.get("action_type") == "answer":
                                 extra = extra2
@@ -365,6 +394,10 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
                     _warmup_like_eqa(pipeline=pipeline, habitat_data=habitat_data, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, output_path=question_path, segmenter=segmenter, save_image=cfg.vlm.use_image, num_yaws=pre_answer_lookaround_yaws)
                     continue
 
+                if action_type == "face" and extra.get("face_hab") is not None:
+                    _face_point(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, question_path, extra["face_hab"], segmenter, cfg.vlm.use_image)
+                    continue
+
                 if target_pose is not None:
                     path = habitat_sim.nav.ShortestPath()
                     path.requested_start = agent_st.position
@@ -379,8 +412,14 @@ def main(cfg, dataset_type: str = "spatial", skip: int = 0, max_steps: int = 25)
                         poses = habitat_data.get_trajectory_from_path_habitat_frame(pos_habitat_to_normal([path.requested_end])[0], desired_path, habitat_data.get_heading_angle(), 0.0)
                         run(pipeline, habitat_data, poses, output_path=question_path, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, save_image=cfg.vlm.use_image, segmenter=segmenter)
                         traj_length += get_traj_len_from_poses(poses)
+                        if extra.get("look_after"):
+                            _warmup_like_eqa(pipeline=pipeline, habitat_data=habitat_data, rr_logger=rr_logger, tsdf_planner=tsdf_planner, sg_sim=sg_sim, output_path=question_path, segmenter=segmenter, save_image=cfg.vlm.use_image, num_yaws=pre_answer_lookaround_yaws)
+                        if extra.get("face_hab") is not None:
+                            _face_point(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, question_path, extra["face_hab"], segmenter, cfg.vlm.use_image)
                     else:
                         click.secho(f"Pathfinding failed to {action_type} {target_id}", fg="red")
+                        if extra.get("face_hab") is not None:
+                            _face_point(pipeline, habitat_data, rr_logger, tsdf_planner, sg_sim, question_path, extra["face_hab"], segmenter, cfg.vlm.use_image)
 
             ep_time = time.time() - ep_t0
             final_conf = float(final_pred.get("confidence", 0.0)) if isinstance(final_pred, dict) else 0.0

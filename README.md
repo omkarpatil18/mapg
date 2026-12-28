@@ -44,6 +44,13 @@ The repository includes the current MAPG Habitat workflow, benchmarking code, mu
 - arXiv: https://arxiv.org/abs/2603.19166
 - Project page: https://lakshya-asu.github.io/Meanings-Measurements-Multi-Agent-Probabilistic-Grounding/
 
+## Reproducing the paper
+
+[`REPRODUCE.md`](./REPRODUCE.md): set up (`scripts/mapg_bench/setup.sh`), run (`scripts/mapg_bench/run_all.sh`) and
+evaluate (`src/evals/mapg_bench/evaluate.py`). MAPG-Bench itself is in [`benchmark/mapg_bench/`](./benchmark/mapg_bench/)
+and on [Hugging Face](https://huggingface.co/datasets/SwagatP/MAPG-Bench); the annotation tool is in
+[`tools/annotation/`](./tools/annotation/).
+
 ## What This Repo Contains
 
 - **MAPG planners** for metric-semantic grounding and multi-agent reasoning
