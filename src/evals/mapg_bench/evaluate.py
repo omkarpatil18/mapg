@@ -68,7 +68,7 @@ class Split:
         self.dcmd = np.array([float(r["distance_m"]) if str(r.get("distance_m", "")).strip() else 0.0 for r in self.rows])
         self.rel = [rel_of(r["msp_question"]) for r in self.rows]
         self.grp = [GROUP.get(x, "other") for x in self.rel]
-        self.vert = [g == "above/below" for g in self.grp]
+        self.vert = [g == "above/below" or str(r.get("score_3d", "")).strip() == "1" for g, r in zip(self.grp, self.rows)]   # v2: 'on/in' goals scored in 3D
         self.tau = np.clip(0.5 * np.linalg.norm(self.ann - self.anc, axis=1), 0.25, 1.0)
         # Fixes (MAPG_EVAL_LEGACY=1 restores the paper's scoring):
         #  - "between" rows: anchor_center is the spawn (between split) or an arbitrary object (main), so the
@@ -76,7 +76,8 @@ class Split:
         #  - "near" rows (no direction): score the distance from the anchor only, |r_pred - r_label|.
         legacy = os.environ.get("MAPG_EVAL_LEGACY", "0") == "1"
         q = [r["msp_question"].lower() for r in self.rows]
-        self.between = [(not legacy) and "between" in x for x in q]
+        # v2 files carry rel_group ('door between the two windows' is a left/right query, not a between query)
+        self.between = [(not legacy) and (r["rel_group"] == "between" if r.get("rel_group") else "between" in x) for r, x in zip(self.rows, q)]
         self.near = [(not legacy) and self.rel[i] == "other" and re.search(r"\bnear\b", q[i]) is not None and not self.between[i]
                      for i in range(len(q))]
         self.tau = np.where(self.between, 0.5, self.tau)
