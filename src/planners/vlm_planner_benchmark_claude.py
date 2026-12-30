@@ -162,8 +162,11 @@ class VLMPlannerEQAClaude(VLMPlannerEQAGemini):
         # call (leaked <parameter> markup, answer dropped; Nov 2026), so the schema is sent as a strict json_schema
         # response format instead -- the same constraint, as upstream GraphEQA's Gemini response_schema.
         structured = os.environ.get("MAPG_PLANNER_STRUCTURED", "0") == "1"
-        response_dict = None
+        response_dict = None; tries = 0
         while response_dict is None:
+            tries += 1
+            if tries > 6:   # the model keeps returning unusable output: no step (ends the episode with the current answer)
+                print("[planner] 6 unusable replies in a row; giving up on this step"); response_dict = {}; break
             try:
                 start = time.time()
                 if structured:  # same schema as a structured output instead of a forced tool call (see below)
@@ -195,6 +198,7 @@ class VLMPlannerEQAClaude(VLMPlannerEQAGemini):
                     with open(os.environ["MAPG_PLANNER_DUMP"], "a") as fh:
                         fh.write(json.dumps({"stop": getattr(resp, "stop_reason", None), "input": response_dict}, default=str) + "\n")
             except Exception as e:
+                response_dict = None   # a reply that failed to parse must be re-asked, not used
                 print(f"An error occurred: {e!r} (cause: {e.__cause__!r}). Sleeping for 45s")
                 time.sleep(45)
 

@@ -51,7 +51,7 @@ class ClaudeOrchestratorAgent:
         # Anthropic SDK with CLAUDE_API_KEY, or the local `claude` CLI on a subscription (see claude_client.py)
         self.client = make_claude_client()
 
-    def process(self, blackboard: Blackboard) -> Dict[str, Any]:
+    def process(self, blackboard: Blackboard, _retry: bool = True) -> Dict[str, Any]:
         sys_prompt = f"""
         You are the Semantic Orchestrator for a robotic spatial reasoning pipeline.
         Your job is to deconstruct a user's query into a structured execution graph.
@@ -87,7 +87,6 @@ class ClaudeOrchestratorAgent:
         
         Agent Exact Position: {blackboard.agent_pose_hab}
         Agent Yaw (rad): {blackboard.agent_yaw_rad}
-        Robot start position: {getattr(blackboard, "start_pose_hab", None)}
         
         GLOBAL FAILURE HISTORY (VERIFIER FEEDBACK):
         {blackboard.global_history}
@@ -119,6 +118,8 @@ class ClaudeOrchestratorAgent:
             blackboard.append_event("Orchestrator(Claude)", "ParseQuery", parsed, "PASS")
             return parsed
         except Exception as e:
+            if _retry and isinstance(e, json.JSONDecodeError):   # one re-ask on an unparseable reply
+                return self.process(blackboard, _retry=False)
             error_msg = f"Failed to orchestrate query (Claude): {e}"
             blackboard.append_event("Orchestrator(Claude)", "Error", error_msg, "FAIL")
             return {"error": error_msg}

@@ -655,6 +655,21 @@ class MultiAgentMSPPlanner:
             
             else:
                 primary_anchor_id = self.locked_anchor_id
+                cur = ground_out["grounded_anchors"][0]["matched_object_id"] if anchor_in_view else "NONE"
+                # Re-ground (program mode): the lock is set at the first sighting, often from far away. If the Grounding
+                # Agent, now closer, picks another instance in view, the newer judgement wins (at most twice per episode,
+                # so two instances cannot alternate forever); the robot then goes to it and verifies again.
+                if (_program_on() and cur not in ("NONE", self.locked_anchor_id) and getattr(self, "n_relocks", 0) < 2
+                        and any(o["id"] == cur for o in objects)):
+                    self.n_relocks = getattr(self, "n_relocks", 0) + 1
+                    self.fx_info.setdefault("relocks", []).append({"step": step_num, "from": self.locked_anchor_id, "to": cur})
+                    self.blackboard.global_history += f"Step {step_num}: anchor re-grounded {self.locked_anchor_id} -> {cur} (closer view)\n"
+                    click.secho(f"[Anchor Re-grounded] {self.locked_anchor_id} -> {cur}", fg="yellow", bold=True)
+                    self.locked_anchor_id = cur
+                    self.locked_anchor_pos = self.sg_sim.get_position_from_id(cur)
+                    self.steps_since_anchor_seen = 0
+                    return finalize_step(self.locked_anchor_pos, cur, False, 0.0, {"action_type": "goto_object", "chosen_id": cur,
+                                         "thought": "Grounding now prefers another instance seen from closer; re-locking and verifying it."})
                 if anchor_in_view and ground_out["grounded_anchors"][0]["matched_object_id"] == self.locked_anchor_id:
                     self.steps_since_anchor_seen = 0
                 else:

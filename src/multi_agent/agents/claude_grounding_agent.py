@@ -31,7 +31,7 @@ class ClaudeGroundingAgent:
         # Anthropic SDK with CLAUDE_API_KEY, or the local `claude` CLI on a subscription (see claude_client.py)
         self.client = make_claude_client()
 
-    def process(self, blackboard: Blackboard, orchestrator_output: Dict[str, Any]) -> Dict[str, Any]:
+    def process(self, blackboard: Blackboard, orchestrator_output: Dict[str, Any], _retry: bool = True) -> Dict[str, Any]:
         available_objs = [{"id": o.get("id"), "name": o.get("name", ""), "pos": o.get("position")} for o in blackboard.available_objects if isinstance(o, dict)]
         
         sys_prompt = f"""
@@ -99,6 +99,8 @@ class ClaudeGroundingAgent:
             blackboard.append_event("Grounding(Claude)", "MatchObjects", parsed, "PASS")
             return parsed
         except Exception as e:
+            if _retry and isinstance(e, json.JSONDecodeError):   # one re-ask on an unparseable reply
+                return self.process(blackboard, orchestrator_output, _retry=False)
             error_msg = f"Visual grounding failed (Claude): {e}"
             blackboard.append_event("Grounding(Claude)", "Error", error_msg, "FAIL")
             return {"error": error_msg, "needs_exploration": True}

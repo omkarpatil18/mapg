@@ -242,6 +242,8 @@ class OpenRouterMessagesClient:
                 kw["tool_choice"] = "required"
         if self.provider:
             kw["extra_body"] = {"provider": self.provider}
+        if os.environ.get("MAPG_OPENROUTER_EXTRA_BODY"):   # per-backend request fields, e.g. Qwen non-thinking mode
+            kw["extra_body"] = {**kw.get("extra_body", {}), **json.loads(os.environ["MAPG_OPENROUTER_EXTRA_BODY"])}
         last = None
         for attempt in range(self.retries):
             try:
