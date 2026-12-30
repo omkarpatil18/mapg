@@ -1,5 +1,6 @@
 import os
 import json
+from src.multi_agent.jsonutil import loads_lenient
 import re
 import anthropic
 from typing import Dict, Any, Literal
@@ -95,7 +96,7 @@ class ClaudeQaAgent:
             elif "```" in text:
                 text = text.split("```")[-1].split("```")[0].strip()
                 
-            parsed = json.loads(text)
+            parsed = loads_lenient(text)
             
             out = {
                 "ok": True,

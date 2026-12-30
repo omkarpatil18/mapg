@@ -1,5 +1,6 @@
 import os
 import json
+from src.multi_agent.jsonutil import loads_lenient
 import base64
 import mimetypes
 import anthropic
@@ -49,13 +50,17 @@ class ClaudeVerifierAgent:
         Task:
         1. Program: does every Orchestrator clause come from words in the question, with the right objects, relation,
            distance and frame of reference ('object' = the object's own sides, 'viewer' = as seen by a person looking at it)?
-        2. Grounding: is the grounded object the one the question describes (including modifiers)?
+        2. Grounding: is the grounded object the one the question describes (including modifiers)? For questions naming
+           several objects, GroupSelect may replace the Grounding agent's first match with another instance so that the
+           chosen objects are near each other; GroupSelect's assignment is the final one, so judge that one and do not fail
+           because it differs from the first match. NONE means the object has not been found yet and the robot keeps
+           searching; that is not an error.
         3. Front: look at the image. Does the Spatial Agent's stated FRONT of the object ('front_direction' and
            'theta_front_cam': the direction the object's front faces in the camera frame, 0 = away from the camera,
            +1.57 = left of the image, -1.57 = right, 3.14 = toward the camera) match the side its user faces?
            Note: 'theta_cam' / 'theta' in the ledger are the GOAL direction derived from the front, not the front itself.
-        3. CRITICAL RULE: Be lenient on exact label nomenclature. If the Orchestrator/Grounding agents selected a 'sofa' instead of a 'couch', or a 'monitor' instead of a 'tv', DO NOT fail them. Accept synonymous or functionally equivalent object labels.
-        4. If one of these is clearly wrong, output FAIL, name it in 'component', and explain in 'feedback'. Otherwise, output PASS.
+        4. CRITICAL RULE: Be lenient on exact label nomenclature. If the Orchestrator/Grounding agents selected a 'sofa' instead of a 'couch', or a 'monitor' instead of a 'tv', DO NOT fail them. Accept synonymous or functionally equivalent object labels.
+        5. If one of these is clearly wrong, output FAIL, name it in 'component', and explain in 'feedback'. Otherwise, output PASS.
         """
         
         content = [{"type": "text", "text": prompt}]
@@ -86,7 +91,7 @@ class ClaudeVerifierAgent:
             elif "```" in text:
                 text = text.split("```")[-1].split("```")[0].strip()
                 
-            parsed = json.loads(text)
+            parsed = loads_lenient(text)
             blackboard.append_event("Verifier(Claude)", "Critique", parsed, parsed["status"])
             return parsed
         except Exception as e:

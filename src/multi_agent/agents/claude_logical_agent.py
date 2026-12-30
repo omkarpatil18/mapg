@@ -1,5 +1,6 @@
 import os
 import json
+from src.multi_agent.jsonutil import loads_lenient
 import re
 import anthropic
 from typing import Dict, Any
@@ -75,7 +76,7 @@ class ClaudeLogicalAgent:
             elif "```" in text:
                 text = text.split("```")[-1].split("```")[0].strip()
                 
-            parsed = json.loads(text)
+            parsed = loads_lenient(text)
             
             if parsed.get("target_frontier_id") not in frontier_ids:
                 parsed["target_frontier_id"] = frontier_ids[0]

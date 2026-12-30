@@ -1,5 +1,6 @@
 import os
 import json
+from src.multi_agent.jsonutil import loads_lenient
 import re
 import anthropic
 from enum import Enum
@@ -110,7 +111,7 @@ class ClaudeOrchestratorAgent:
             elif "```" in text:
                 text = text.split("```")[-1].split("```")[0].strip()
                 
-            parsed = json.loads(text)
+            parsed = loads_lenient(text)
             
             if isinstance(parsed.get('composition_logic'), Enum):
                  parsed['composition_logic'] = parsed['composition_logic'].value

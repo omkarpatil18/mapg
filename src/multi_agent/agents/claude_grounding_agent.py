@@ -1,5 +1,6 @@
 import os
 import json
+from src.multi_agent.jsonutil import loads_lenient
 import re
 import base64
 import mimetypes
@@ -94,7 +95,7 @@ class ClaudeGroundingAgent:
             elif "```" in text:
                 text = text.split("```")[-1].split("```")[0].strip()
                 
-            parsed = json.loads(text)
+            parsed = loads_lenient(text)
             blackboard.append_event("Grounding(Claude)", "MatchObjects", parsed, "PASS")
             return parsed
         except Exception as e:

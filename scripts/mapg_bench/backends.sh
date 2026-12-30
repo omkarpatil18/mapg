@@ -9,7 +9,8 @@
 #   qwen3vl235b    qwen/qwen3-vl-235b-a22b-instruct via OpenRouter, providers pinned, fp8
 #   gemma4_31b     google/gemma-4-31b-it via OpenRouter, providers pinned, bf16
 #   gemma4_31b_asu gemma4-31b-it on the ASU RC gateway (free; key in ~/.config/mapg/asu_api_key)
-#   qwen3vl32b_asu qwen3-vl-32b on the ASU RC gateway
+#   qwen36_35b_asu qwen36-35b-a3b (Qwen 3.6, vision, thinks before answering) on the ASU RC gateway
+#   qwen3vl32b_asu qwen3-vl-32b on the ASU RC gateway (retired there 2026-12-19)
 # Keys: OPENROUTER_API_KEY / OPENAI_API_KEY / CLAUDE_API_KEY in the environment, or one line each in
 # ~/.config/mapg/{openrouter,openai,claude}_api_key (chmod 600).
 mapg_backend() {
@@ -25,8 +26,10 @@ mapg_backend() {
                           MAPG_OPENROUTER_PROVIDER_ORDER=crusoe,novita MAPG_OPENROUTER_QUANT=bf16 ;;
     gemma4_31b_asu) export MAPG_CLAUDE_BACKEND=openrouter MAPG_OPENROUTER_MODEL=gemma4-31b-it \
                           MAPG_OPENROUTER_BASE_URL=https://openai.rc.asu.edu/v1 MAPG_OPENROUTER_KEY_FILE="$HOME/.config/mapg/asu_api_key" ;;
+    qwen36_35b_asu) export MAPG_CLAUDE_BACKEND=openrouter MAPG_OPENROUTER_MODEL=qwen36-35b-a3b \
+                          MAPG_OPENROUTER_BASE_URL=https://openai.rc.asu.edu/v1 MAPG_OPENROUTER_KEY_FILE="$HOME/.config/mapg/asu_api_key" ;;
     qwen3vl32b_asu) export MAPG_CLAUDE_BACKEND=openrouter MAPG_OPENROUTER_MODEL=qwen3-vl-32b \
                           MAPG_OPENROUTER_BASE_URL=https://openai.rc.asu.edu/v1 MAPG_OPENROUTER_KEY_FILE="$HOME/.config/mapg/asu_api_key" ;;
-    *) echo "unknown backend '$1' (claude_opus46 | gpt6luna | gemini25pro | qwen3vl235b | gemma4_31b | gemma4_31b_asu | qwen3vl32b_asu)" >&2; return 2 ;;
+    *) echo "unknown backend '$1' (claude_opus46 | gpt6luna | gemini25pro | qwen3vl235b | gemma4_31b | gemma4_31b_asu | qwen36_35b_asu | qwen3vl32b_asu)" >&2; return 2 ;;
   esac
 }

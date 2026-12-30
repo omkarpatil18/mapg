@@ -12,12 +12,16 @@ CFG = os.path.join(REPO, "src", "cfg")
 # GraphEQA planner name per backend; the shared Claude planner code serves every backend through the adapter
 PLANNER = {"claude_opus46": ("claude-opus-4-6", None), "gpt6luna": ("gpt-6-luna", "openai"),
            "gemini25pro": ("google/gemini-2.5-pro", "openrouter"), "qwen3vl235b": ("qwen/qwen3-vl-235b-a22b-instruct", "openrouter"),
-           "gemma4_31b": ("google/gemma-4-31b-it", "openrouter")}
-BACKENDS = list(PLANNER)
+           "gemma4_31b": ("google/gemma-4-31b-it", "openrouter"),
+           "gemma4_31b_asu": ("gemma4-31b-it", "openrouter"), "qwen36_35b_asu": ("qwen36-35b-a3b", "openrouter")}
+ASU = ("gemma4_31b_asu", "qwen36_35b_asu")   # free ASU gateway backends, run on MAPG-Bench v2
+BACKENDS = [b for b in PLANNER if b not in ASU]
 SPLITS = {"main": None, "between": None, "occlusion": None, "commonsense": None,
           # ablation: the 20-query subset of the main split (rows flagged subset_ablation20), Claude Opus 4.6 only
           "ablation20": [4, 7, 14, 15, 17, 18, 21, 24, 32, 34, 53, 58, 63, 67, 73, 77, 85, 93, 95, 97]}
-QFILE = {"main": "main", "between": "between", "occlusion": "occlusion", "commonsense": "commonsense", "ablation20": "main"}
+# MAPG-Bench v2 (benchmark/mapg_bench_v2): 147-row main (between merged in) and the 12-episode occlusion split
+SPLITS.update({"v2main": None, "v2occlusion": None})
+QFILE = {"v2main": "v2/main", "v2occlusion": "v2/occlusion", "main": "main", "between": "between", "occlusion": "occlusion", "commonsense": "commonsense", "ablation20": "main"}
 TEMPLATE = os.path.join(REPO, "scripts", "mapg_bench", "templates", "{method}.yaml")  # configs of the final paper runs
 
 
@@ -30,7 +34,8 @@ def render(method, backend, split, variant=""):
             f"\n  shared_planner: true   # Claude planner code (same prompt/tool schema) served by MAPG_CLAUDE_BACKEND={route}" if route else ""))
     run = f"{method}_{backend}" + (f"_{variant}" if variant else "")
     body = re.sub(r"^output_path: .*$", f"output_path: ../results/mapg_bench/{split}/{run}/${{exp_name}}", body, flags=re.M)
-    data = f"  question_data_path: 'benchmark/mapg_bench/{QFILE[split]}/questions.csv'   # spawn in every row\n  init_pose_data_path: ''"
+    qf = QFILE[split]; bench = "mapg_bench_v2" if qf.startswith("v2/") else "mapg_bench"; qf = qf.split("/")[-1]
+    data = f"  question_data_path: 'benchmark/{bench}/{qf}/questions.csv'   # spawn in every row\n  init_pose_data_path: ''"
     if SPLITS[split]:
         data += f"\n  only_rows: {SPLITS[split]}   # 20-query ablation subset (subset_ablation20 = 1)"
     body = re.sub(r"^  question_data_path: .*\n  init_pose_data_path: .*$", data, body, flags=re.M)
@@ -46,6 +51,8 @@ def main():
     jobs = [(m, b, s, "") for s in ("main", "between", "occlusion", "commonsense") for b in BACKENDS for m in ("mapg", "grapheqa")]
     jobs += [("mapg", "claude_opus46", "ablation20", ""), ("mapg", "claude_opus46", "ablation20", "singlecot"),
              ("grapheqa", "claude_opus46", "ablation20", ""), ("mapg", "claude_opus46", "occlusion", "singlecot")]
+    jobs += [(m, b, s, "") for s in ("v2main", "v2occlusion") for b in ASU for m in ("mapg", "grapheqa")]
+    jobs += [("mapg", b, s, "fx-orient") for s in ("v2main", "v2occlusion") for b in ASU]   # MAPG + Orient Anything front check
     for m, b, s, v in jobs:
         name = f"{m}_{b}_{s}" + (f"_{v}" if v else "")
         open(os.path.join(out, name + ".yaml"), "w").write(render(m, b, s, v)); n += 1

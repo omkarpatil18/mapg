@@ -1,5 +1,6 @@
 import os
 import json
+from src.multi_agent.jsonutil import loads_lenient
 import math
 import base64
 import mimetypes
@@ -108,7 +109,7 @@ class ClaudeSpatialAgent:
             text = text.split("```json")[-1].split("```")[0].strip()
         elif "```" in text:
             text = text.split("```")[-1].split("```")[0].strip()
-        parsed = json.loads(text)
+        parsed = loads_lenient(text)
         if isinstance(parsed, dict) and "properties" in parsed and "front_direction" not in parsed:
             raise SchemaEcho("reply repeated the JSON schema instead of filling it in")
         front_dir = str(parsed.get("front_direction", "")).strip().lower()

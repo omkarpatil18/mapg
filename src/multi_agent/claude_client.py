@@ -14,6 +14,7 @@ Meant for pilots and offline re-queries; a full benchmark should use the SDK. Ca
 """
 import base64
 import json
+from src.multi_agent.jsonutil import loads_lenient
 import os
 import shutil
 import subprocess
@@ -157,7 +158,7 @@ class OpenAIMessagesClient:
                 for o in r.output:
                     if o.type == "function_call":
                         try:
-                            args = json.loads(o.arguments)
+                            args = loads_lenient(o.arguments)
                         except json.JSONDecodeError:
                             args = o.arguments
                         blocks.append(SimpleNamespace(type="tool_use", name=o.name, input=args, id=o.call_id))
@@ -256,7 +257,7 @@ class OpenRouterMessagesClient:
                 blocks = []
                 for tc in (msg.tool_calls or []):
                     try:
-                        args = json.loads(tc.function.arguments)
+                        args = loads_lenient(tc.function.arguments)
                     except json.JSONDecodeError:
                         args = tc.function.arguments
                     blocks.append(SimpleNamespace(type="tool_use", name=tc.function.name, input=args, id=tc.id))
