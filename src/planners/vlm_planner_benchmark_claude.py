@@ -155,6 +155,11 @@ class VLMPlannerEQAClaude(VLMPlannerEQAGemini):
             content += [{"type": "text", "text": "CURRENT IMAGE: This image represents the current view of the agent. Use this as additional information."},
                         {"type": "image", "source": {"type": "base64", "media_type": mimetypes.guess_type(image_path)[0],
                                                      "data": encode_image(image_path)}}]
+            from src.scene_graph import map_cues as MC   # MAPG_MAP_CUES=1: the id-tagged view, as MAPG's Grounding agent gets it
+            tagged = MC.tagged_image_for(self.sg_sim, self._output_path) if MC.on() else None
+            if tagged:
+                content += [{"type": "text", "text": MC.TAG_NOTE},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encode_image(tagged)}}]
         tool = {"name": "planner_response", "description": "Report the plan, descriptions and answer.",
                 "input_schema": self._response_schema()}
 

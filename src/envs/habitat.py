@@ -94,6 +94,14 @@ def run(
         curr_img = Image.fromarray(habitat_data.rgb)
         curr_img.save(output_path / "current_img.png")
 
+    if sg_sim is not None:
+        # map cues (src/scene_graph/map_cues.py): the robot's own TSDF and the pose of the view saved as current_img.png
+        sg_sim.tsdf_planner = tsdf_planner if tsdf_planner else getattr(sg_sim, "tsdf_planner", None)
+        try:
+            sg_sim.view_pose = (np.asarray(habitat_data._sim.get_agent(0).get_state().position, float), float(habitat_data.get_heading_angle()))
+        except Exception:
+            pass
+
     if sg_sim:
         # Should be done after saving default image cos this update overwrites it
         sg_sim.update(

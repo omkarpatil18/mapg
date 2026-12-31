@@ -514,7 +514,16 @@ Question Type: {question_type}]
 
     def get_next_action(self):
         agent_state = self.sg_sim.get_current_semantic_state_str()
-        current_state_prompt = self.get_current_state_prompt(self.sg_sim.scene_graph_str, agent_state)
+        # MAPG_MAP_CUES=1: the same map-derived cues MAPG's agents get (src/scene_graph/map_cues.py): open-floor side per
+        # object in the scene graph, the room's wall directions in the agent state, and (Claude/shared planner) the id-tagged view
+        from src.scene_graph import map_cues as MC
+        if MC.on():
+            sg_str = MC.scene_graph_str_with_cues(self.sg_sim)
+            ax = MC.wall_axis_for_agent(self.sg_sim)
+            agent_state = f"{agent_state}. {MC.OPEN_FLOOR_NOTE}" + (f" {MC.wall_text_scene_frame(ax)}" if ax else "")
+        else:
+            sg_str = self.sg_sim.scene_graph_str
+        current_state_prompt = self.get_current_state_prompt(sg_str, agent_state)
 
         step, img_desc, sg_desc, question_type, answer = self.get_gemini_output(current_state_prompt)
 

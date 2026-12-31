@@ -337,6 +337,8 @@ class MultiAgentMSPPlanner:
         if getattr(self.blackboard, "start_pose_hab", None) is None:
             self.blackboard.start_pose_hab = [round(float(v), 3) for v in agent_pos_hab]   # where the robot started (viewer frame 'robot_start')
         self.blackboard.free_discs = self._free_space_balls() if os.environ.get("MAPG_PROGRAM", "1") == "1" else []
+        from src.scene_graph import map_cues as MC   # MAPG_MAP_CUES=1: room wall directions (GraphEQA gets the same)
+        self.blackboard.wall_axis = MC.wall_axis_for_agent(self.sg_sim) if MC.on() else None
         self.blackboard.update_state(
             t=step_num,
             pose=agent_pos_hab,

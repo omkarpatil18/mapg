@@ -28,6 +28,28 @@ _STRIP_ENV = ("CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_COD
 _EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
 
 
+def _dump_prompt(system, messages, tools=None, response_format=None):
+    """MAPG_PROMPT_DUMP=<path>: append the exact text of every request (images as placeholders) as one JSON line, so
+    the rendered prompt of each agent can be audited."""
+    path = os.environ.get("MAPG_PROMPT_DUMP")
+    if not path:
+        return
+    import json as _json, inspect as _inspect
+    def parts(c):
+        if isinstance(c, str):
+            return [c]
+        return [b.get("text", "") if b.get("type") == "text" else f"[{b.get('type')} {len(str(b.get('source', {}).get('data', '')))} b64 chars]" for b in c]
+    caller = next((f"{f.filename.split('/')[-1]}:{f.function}" for f in _inspect.stack()[2:6] if "claude_client" not in f.filename), "?")
+    rec = {"caller": caller, "system": system if isinstance(system, str) else str(system),
+           "messages": [{"role": m["role"], "content": parts(m["content"])} for m in messages],
+           "tools": bool(tools), "response_format": bool(response_format)}
+    try:
+        with open(path, "a") as fh:
+            fh.write(_json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
+
+
 class ClaudeCliClient:
     def __init__(self, claude_bin: str = "claude", timeout_s: int = 300, retries: int = 2, default_model: str = None):
         self.claude_bin = claude_bin
@@ -136,6 +158,7 @@ class OpenAIMessagesClient:
 
     def create(self, model: str = None, messages=(), system: str = "", max_tokens: int = 2048, tools=None,
                tool_choice=None, **_ignored):
+        _dump_prompt(system, messages, tools)
         kw = dict(model=self.model, input=[{"role": m["role"], "content": self._content(m["content"], m["role"])} for m in messages],
                   max_output_tokens=max(int(max_tokens), self.max_out))
         if system:
@@ -224,6 +247,7 @@ class OpenRouterMessagesClient:
 
     def create(self, model: str = None, messages=(), system: str = "", max_tokens: int = 2048, tools=None,
                tool_choice=None, temperature=None, response_format=None, **_ignored):
+        _dump_prompt(system, messages, tools, response_format)
         msgs = []
         if system:
             msgs.append({"role": "system", "content": system if isinstance(system, str) else "\n".join(b.get("text", "") for b in system)})

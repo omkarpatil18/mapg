@@ -162,6 +162,9 @@ class ClaudeSpatialAgent:
         of = self.open_floor_text(blackboard, anchor_obj, name)
         if of:
             neighbours += "\n" + of
+        if getattr(blackboard, "wall_axis", None):   # MAPG_MAP_CUES=1 (src/scene_graph/map_cues.py; GraphEQA gets the same)
+            from src.scene_graph import map_cues as MC
+            neighbours += "\n" + MC.wall_text_camera_frame(blackboard.wall_axis, blackboard.agent_yaw_rad)
         # MAPG_FIXES=mark: ring the grounded anchor in the photo (projected from the robot's pose), so the front is judged
         # on the object the robot grounded, not on another instance in view
         marked = False
