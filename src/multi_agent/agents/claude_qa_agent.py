@@ -72,6 +72,7 @@ class ClaudeQaAgent:
         {json.dumps([{"id": f.get("id", ""), "position": f.get("position")} for f in blackboard.available_frontiers if isinstance(f, dict)], indent=2)}
         
         Environment Scene Graph (Topological Layout):
+        (Scene graph text below: positions are [x, y, z] with z = height. The position lists above are [x, height, z]; same x.)
         {blackboard.scene_graph_str}
         
         Current Environment Semantic State (Agent Room Node):

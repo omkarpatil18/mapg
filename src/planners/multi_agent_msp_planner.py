@@ -319,6 +319,10 @@ class MultiAgentMSPPlanner:
             img_path = str(img_path)
             
         agent_state_str = self.sg_sim.get_current_semantic_state_str()
+        # The scene graph reports the agent node in Hydra's z-up frame; the agents see every object position in the
+        # Habitat y-up frame. Restate the agent position in that same frame so the prompt has one coordinate system.
+        agent_state_str = re.sub(r"at position \[[^\]]*\]", "at position " + str([round(float(v), 2) for v in agent_pos_hab]),
+                                 agent_state_str, count=1)
         
         # --- Step Header Logging ---
         step_num = self.blackboard.step_t + 1
