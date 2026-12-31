@@ -112,3 +112,14 @@ if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):
             f(); print("ok", k)
+
+
+def test_toward_overrides_conflicting_dir():
+    import numpy as np, math
+    from src.multi_agent.program import evaluate
+    pos = {0: np.array([0.0, 0.0, 0.0]), 1: np.array([5.0, 0.0, 0.0])}   # table at +x
+    cl = [{"type": "dist", "anchor": 0, "distance_m": 2.0},
+          {"type": "dir", "anchor": 0, "relation": "behind", "frame": "object", "frame_object": 0, "frame_confidence": 1.0, "viewpoint": "facing_front"},
+          {"type": "toward", "anchor": 0, "other": [1]}]
+    g, info = evaluate(cl, pos, {0: 0.0}, {})   # front faces +x -> 'behind' points to -x, against the table
+    assert g[0] > 1.5 and any("conflicts" in r for _, r in info["skipped"])

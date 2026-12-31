@@ -170,6 +170,10 @@ def needs_front(clauses: List[Dict]) -> List[int]:
 # ----------------------------------------------------------------------------------------------------------------------
 # directions
 # ----------------------------------------------------------------------------------------------------------------------
+def _wrap(x):
+    return (x + math.pi) % (2 * math.pi) - math.pi
+
+
 def _yaw(v) -> float:
     return math.atan2(float(v[2]), float(v[0]))
 
@@ -255,6 +259,16 @@ def evaluate(clauses: List[Dict], pos: Dict[int, np.ndarray], fronts: Dict[int, 
                     comps.append((math.log(w), th, fr))
             if not comps:
                 skipped.append((k, "no front / viewpoint for the requested frame")); continue
+            # A toward/away clause on the same anchor fixes the side from two measured positions; a direction that
+            # rests on an estimated front and points more than 90 deg away from it is dropped ("behind the counter
+            # towards the table": the table says which side is meant).
+            geo = [_yaw(np.mean([np.asarray(pos[i], float) for i in g["other"] if i in pos], 0) - a) + (0.0 if g["type"] == "toward" else math.pi)
+                   for g in clauses if g["type"] in ("toward", "away") and g["anchor"] == c["anchor"] and any(i in pos for i in g["other"])]
+            if geo:
+                kept = [cp for cp in comps if all(abs(_wrap(cp[1] - g)) <= math.pi / 2 for g in geo)]
+                if not kept:
+                    skipped.append((k, "direction conflicts with a toward/away clause on the same anchor")); continue
+                comps = kept
             if len(comps) == 1:
                 th = comps[0][1]
                 terms.append(("and", lambda X, Z, a=a, th=th: _lobe(X, Z, a, th, kappa)))

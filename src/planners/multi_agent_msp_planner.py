@@ -291,11 +291,29 @@ class MultiAgentMSPPlanner:
                 frontiers.append({"id": str(fid), "name": "frontier", "position": pos_hab.tolist(), "size": [0.5, 0.5, 0.5]})
         return objects, frontiers
 
+    def _explore_step(self, frontiers, objects, finalize_step, thought):
+        """Go to a frontier; with none left, walk to the known object farthest from everywhere the robot has been
+        (a door, a far piece of furniture), which opens new space. Only with no objects either: look around."""
+        if frontiers:
+            fid = str(frontiers[0]["id"])
+            return finalize_step(self.sg_sim.get_position_from_id(fid), fid, False, 0.0, {"action_type": "goto_frontier", "chosen_id": fid, "thought": thought})
+        tried = getattr(self, "fallback_tried", set()); self.fallback_tried = tried
+        V = np.array(getattr(self, "visited", []) or [[0, 0, 0]], float)
+        cands = [(float(np.min(np.hypot(V[:, 0] - o["position"][0], V[:, 2] - o["position"][2]))), o) for o in objects
+                 if o["id"] not in tried and o.get("position") is not None]
+        cands = [c for c in cands if c[0] > 1.5]
+        if cands:
+            d, o = max(cands, key=lambda c: c[0]); tried.add(o["id"])
+            return finalize_step(self.sg_sim.get_position_from_id(o["id"]), o["id"], False, 0.0, {"action_type": "goto_object", "chosen_id": o["id"],
+                                 "thought": f"{thought} No frontiers left: walking to {o.get('name', o['id'])}, {d:.1f} m from anywhere visited, to open new space."})
+        return finalize_step(None, "", False, 0.0, {"action_type": "lookaround", "chosen_id": "", "thought": thought})
+
     def get_next_action(self, agent_yaw_rad: float = 0.0, agent_pos_hab: Optional[np.ndarray] = None):
         if agent_pos_hab is None:
             agent_pos_hab = np.array([0, 0, 0], dtype=np.float32)
             
         objects, frontiers = self._get_scene_data()
+        self.visited = getattr(self, "visited", []) + [np.asarray(agent_pos_hab, float)]
         img_path = get_latest_image(self.out_path)
         if img_path:
             img_path = str(img_path)
@@ -494,9 +512,7 @@ class MultiAgentMSPPlanner:
                 cand_id = "NONE"
 
             def _explore(thought):
-                fid = str(frontiers[0]["id"]) if frontiers else ""
-                return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0,
-                                     {"action_type": "goto_frontier" if fid else "lookaround", "chosen_id": fid, "thought": thought})
+                return self._explore_step(frontiers, objects, finalize_step, thought)
 
             def _lock(aid, why):
                 o = obj_by_id[aid]
@@ -635,15 +651,12 @@ class MultiAgentMSPPlanner:
         else:
             if not self.locked_anchor_id:
                 if not anchor_in_view:
-                    fid = str(frontiers[0]["id"]) if frontiers else ""
-                    action = "goto_frontier" if fid else "lookaround"
-                    return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": action, "chosen_id": fid, "thought": "Missing anchors. Exploring."})
+                    return self._explore_step(frontiers, objects, finalize_step, "Missing anchors. Exploring.")
 
                 # Check primary anchor
                 primary_anchor_id = ground_out["grounded_anchors"][0]["matched_object_id"]
                 if primary_anchor_id == "NONE":
-                     fid = str(frontiers[0]["id"]) if frontiers else ""
-                     return finalize_step(self.sg_sim.get_position_from_id(fid) if fid else None, fid, False, 0.0, {"action_type": "goto_frontier" if fid else "lookaround", "chosen_id": fid, "thought": "Anchor is NONE. Exploring."})
+                     return self._explore_step(frontiers, objects, finalize_step, "Anchor is NONE. Exploring.")
             
                 # Lock the anchor once found
                 self.locked_anchor_id = primary_anchor_id
