@@ -336,6 +336,7 @@ class MultiAgentMSPPlanner:
         # 1. Update Blackboard
         if getattr(self.blackboard, "start_pose_hab", None) is None:
             self.blackboard.start_pose_hab = [round(float(v), 3) for v in agent_pos_hab]   # where the robot started (viewer frame 'robot_start')
+        self.blackboard.free_discs = self._free_space_balls() if os.environ.get("MAPG_PROGRAM", "0") == "1" else []
         self.blackboard.update_state(
             t=step_num,
             pose=agent_pos_hab,

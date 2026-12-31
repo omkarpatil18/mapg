@@ -81,11 +81,31 @@ class ClaudeSpatialAgent:
             except Exception: continue
             v = [p[0] - anc[0], p[1] - anc[1], p[2] - anc[2]]
             r = math.hypot(v[0], v[2])
-            if r < 0.15 or r > radius or str(o.get("name", "")).lower() in ("floor", "ceiling", "frontier"): continue
+            # walls/floors/ceilings are extended surfaces; their single mapped centre can sit on either side of the object
+            if r < 0.15 or r > radius or str(o.get("name", "")).lower() in ("floor", "ceiling", "frontier", "wall"): continue
             th = world_vector_to_camera_theta(v, blackboard.agent_yaw_rad)
             out.append((r, str(o.get("name", "object")), th, v[1]))
         out.sort(key=lambda t: t[0])
         return out[:maxn]
+
+    @staticmethod
+    def open_floor_text(blackboard: Blackboard, anchor_obj: Dict[str, Any], name: str, r_min: float = 0.3, r_max: float = 2.5) -> str:
+        """Which side of the anchor the robot's mapped free space (Hydra place nodes, blackboard.free_discs) lies on: the
+        clearance-weighted mean bearing of free-space discs 0.3-2.5 m away. Empty when unknown or not clearly one-sided."""
+        discs = getattr(blackboard, "free_discs", None) or []
+        try:
+            ax, az = float(anchor_obj["position"][0]), float(anchor_obj["position"][2])
+        except Exception:
+            return ""
+        sx = sz = wsum = 0.0
+        for x, z, c in discs:
+            dx, dz = x - ax, z - az; r = math.hypot(dx, dz)
+            if r_min <= r <= r_max:
+                sx += c * dx / r; sz += c * dz / r; wsum += c
+        if wsum <= 0 or math.hypot(sx, sz) / wsum < 0.35:
+            return ""
+        th = world_vector_to_camera_theta([sx, 0.0, sz], blackboard.agent_yaw_rad)
+        return f"  - open floor (free space the robot has mapped within 2.5 m): mostly {bearing_words(th)} of the {name}"
 
     @staticmethod
     def format_neighbours(nb: list, name: str) -> str:
@@ -139,6 +159,9 @@ class ClaudeSpatialAgent:
         name = anchor_obj.get("name", "object")
         nb = self.neighbour_list(blackboard, anchor_obj)
         neighbours = self.format_neighbours(nb, name) if "position" in anchor_obj else "  (anchor position unknown)"
+        of = self.open_floor_text(blackboard, anchor_obj, name)
+        if of:
+            neighbours += "\n" + of
         # MAPG_FIXES=mark: ring the grounded anchor in the photo (projected from the robot's pose), so the front is judged
         # on the object the robot grounded, not on another instance in view
         marked = False

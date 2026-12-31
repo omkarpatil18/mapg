@@ -178,3 +178,45 @@ def snap_to_axis(front_w: float, axis_w: float) -> float:
     """Nearest of axis_w + k * 90 deg to front_w."""
     k = round(wrap(front_w - axis_w) / (math.pi / 2))
     return wrap(axis_w + k * math.pi / 2)
+
+
+def project_to_image(p_hab, agent_hab, agent_yaw: float, W: int, H: int, cam_h: float = 1.5, hfov_deg: float = 120.0):
+    """Pinhole projection of a Habitat-frame point into the robot's current view (same camera model as mark_anchor).
+    -> (u, v, depth) or None when it is behind the camera or outside the image."""
+    a = np.asarray(p_hab, float); c = np.asarray(agent_hab, float)
+    w = camera_theta_to_world(0.0, agent_yaw)
+    f = np.array([math.cos(w), 0.0, math.sin(w)]); l = np.array([math.cos(w - math.pi / 2), 0.0, math.sin(w - math.pi / 2)])
+    v = a - np.array([c[0], c[1] + cam_h, c[2]])
+    depth = float(v @ f)
+    if depth < 0.3:
+        return None
+    fx = (W / 2) / math.tan(math.radians(hfov_deg) / 2)
+    u = W / 2 - fx * float(v @ l) / depth
+    y = H / 2 - fx * float(v[1]) / depth
+    if not (0 <= u < W and 0 <= y < H):
+        return None
+    return u, y, depth
+
+
+def mark_ids(img_path: str, out_path: str, objects, agent_hab, agent_yaw: float, max_depth: float = 7.0, max_n: int = 24) -> list:
+    """Set-of-marks overlay: write each mapped object's id number at its projected centre in the current view, so the
+    Grounding Agent can tie what it sees to scene-graph ids instead of doing the 3-D projection in its head. Uses only the
+    robot's own map and pose. Returns the ids drawn (empty list: nothing drawn, no image written)."""
+    from PIL import Image, ImageDraw
+    im = Image.open(img_path).convert("RGB"); W, H = im.size
+    pts = []
+    for o in objects:
+        pr = project_to_image(o["position"], agent_hab, agent_yaw, W, H)
+        if pr and pr[2] <= max_depth:
+            pts.append((pr[2], o["id"], pr[0], pr[1]))
+    pts = sorted(pts)[:max_n]
+    if not pts:
+        return []
+    d = ImageDraw.Draw(im)
+    for _, oid, u, y in pts:
+        t = str(oid).replace("object_", "")
+        tw = 7 * len(t) + 6
+        d.rectangle([u - tw / 2, y - 8, u + tw / 2, y + 8], fill=(255, 255, 0), outline=(0, 0, 0))
+        d.text((u - tw / 2 + 3, y - 6), t, fill=(0, 0, 0))
+    im.save(out_path)
+    return [p[1] for p in pts]

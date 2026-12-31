@@ -66,6 +66,26 @@ class ClaudeGroundingAgent:
         5. CRITICAL: Be highly flexible with object labels. A 'couch' is a 'sofa', a 'tv' is a 'monitor', a 'desk' is a 'table'. Match based on visual function and synonyms rather than strictly requiring the exact string.
         """
         
+        # Set-of-marks (with the spatial program on): a second image, the robot's current single view with every mapped object
+        # in view labelled by its id number at its projected centre (robot pose + its own map; no extra information).
+        marked_path, marked_ids = None, []
+        if os.environ.get("MAPG_PROGRAM", "0") == "1" and blackboard.current_image_path:
+            single = os.path.join(os.path.dirname(blackboard.current_image_path), "current_img.png")
+            if os.path.exists(single) and getattr(blackboard, "agent_pose_hab", None) is not None:
+                try:
+                    from src.multi_agent import fixes as FX
+                    marked_path = os.path.join(os.path.dirname(single), "current_img_ids.png")
+                    objs = [o for o in blackboard.available_objects if isinstance(o, dict) and o.get("position") is not None
+                            and str(o.get("name", "")).lower() not in ("wall", "floor", "ceiling")]
+                    marked_ids = FX.mark_ids(single, marked_path, objs, blackboard.agent_pose_hab, blackboard.agent_yaw_rad)
+                except Exception:
+                    marked_ids = []
+                if not marked_ids:
+                    marked_path = None
+        if marked_path:
+            prompt += ("\n        6. The LAST image is the robot's current view with each mapped object in view labelled by its id number "
+                       "(yellow tag at the object's mapped centre, e.g. '13' = object_13; tags are a robot overlay, not part of the scene, "
+                       "and an object hidden behind a wall can still be tagged). Use the tags to tie what you see to scene-graph ids.\n")
         content = [{"type": "text", "text": prompt}]
         
         if blackboard.current_image_path and os.path.exists(blackboard.current_image_path):
@@ -80,6 +100,9 @@ class ClaudeGroundingAgent:
                 }
             })
             
+        if marked_path:
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encode_image(marked_path)}})
+
         try:
             response = self.client.messages.create(
                 model=self.model_name,
