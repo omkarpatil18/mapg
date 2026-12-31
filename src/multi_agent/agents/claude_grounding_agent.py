@@ -69,12 +69,12 @@ class ClaudeGroundingAgent:
         # Set-of-marks (with the spatial program on): a second image, the robot's current single view with every mapped object
         # in view labelled by its id number at its projected centre (robot pose + its own map; no extra information).
         marked_path, marked_ids = None, []
-        if os.environ.get("MAPG_PROGRAM", "0") == "1" and blackboard.current_image_path:
+        if os.environ.get("MAPG_PROGRAM", "1") == "1" and blackboard.current_image_path:
             single = os.path.join(os.path.dirname(blackboard.current_image_path), "current_img.png")
             if os.path.exists(single) and getattr(blackboard, "agent_pose_hab", None) is not None:
                 try:
                     from src.multi_agent import fixes as FX
-                    marked_path = os.path.join(os.path.dirname(single), "current_img_ids.png")
+                    marked_path = os.path.join(os.path.dirname(single), "sg_id_tags.png")
                     objs = [o for o in blackboard.available_objects if isinstance(o, dict) and o.get("position") is not None
                             and str(o.get("name", "")).lower() not in ("wall", "floor", "ceiling")]
                     marked_ids = FX.mark_ids(single, marked_path, objs, blackboard.agent_pose_hab, blackboard.agent_yaw_rad)

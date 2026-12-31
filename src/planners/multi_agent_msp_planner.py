@@ -336,7 +336,7 @@ class MultiAgentMSPPlanner:
         # 1. Update Blackboard
         if getattr(self.blackboard, "start_pose_hab", None) is None:
             self.blackboard.start_pose_hab = [round(float(v), 3) for v in agent_pos_hab]   # where the robot started (viewer frame 'robot_start')
-        self.blackboard.free_discs = self._free_space_balls() if os.environ.get("MAPG_PROGRAM", "0") == "1" else []
+        self.blackboard.free_discs = self._free_space_balls() if os.environ.get("MAPG_PROGRAM", "1") == "1" else []
         self.blackboard.update_state(
             t=step_num,
             pose=agent_pos_hab,
@@ -662,6 +662,9 @@ class MultiAgentMSPPlanner:
                 primary_anchor_id = ground_out["grounded_anchors"][0]["matched_object_id"]
                 if primary_anchor_id == "NONE":
                      return self._explore_step(frontiers, objects, finalize_step, "Anchor is NONE. Exploring.")
+                if primary_anchor_id not in {o["id"] for o in objects}:   # model returned an id that is not in the map
+                     click.secho(f"[Grounding] unknown id {primary_anchor_id!r}; treating as not found", fg="yellow")
+                     return self._explore_step(frontiers, objects, finalize_step, "Anchor id not in the scene graph. Exploring.")
             
                 # Lock the anchor once found
                 self.locked_anchor_id = primary_anchor_id

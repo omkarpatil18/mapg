@@ -32,5 +32,6 @@ mkdir -p results/mapg_bench/logs
 LOG="results/mapg_bench/logs/$NAME.log"
 if [ "$METHOD" = mapg ]; then ARGS=(--max_steps 10); export MAPG_RUNNER=mapg; else ARGS=(); export MAPG_RUNNER=grapheqa; fi
 echo "[mapg_bench] $NAME  backend=$MAPG_CLAUDE_BACKEND ${MAPG_OPENROUTER_MODEL:-${MAPG_OPENAI_MODEL:-}}  log=$LOG" >&2
-scripts/run_pilot_docker.sh "$CFG" "${ARGS[@]}" > "$LOG" 2>&1
+echo "===== $(date) start =====" >> "$LOG"
+scripts/run_pilot_docker.sh "$CFG" "${ARGS[@]}" >> "$LOG" 2>&1
 echo "[mapg_bench] $NAME done: $(grep -ac Traceback "$LOG" || true) tracebacks" >&2
