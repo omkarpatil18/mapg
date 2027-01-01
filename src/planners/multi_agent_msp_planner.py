@@ -668,6 +668,22 @@ class MultiAgentMSPPlanner:
                      click.secho(f"[Grounding] unknown id {primary_anchor_id!r}; treating as not found", fg="yellow")
                      return self._explore_step(frontiers, objects, finalize_step, "Anchor id not in the scene graph. Exploring.")
             
+                # MAPG_FIXES=gconfirm: confirm the match on the id-tagged view before locking it
+                if FX.on("gconfirm"):
+                    from src.multi_agent.agents.claude_grounding_agent import confirm as _gconfirm
+                    _c = _gconfirm(self.grounder, self.blackboard, (orch_out.get("anchors") or [{}])[0], primary_anchor_id)
+                    _rec = {"step": step_num, "chosen": primary_anchor_id, "same": _c.get("same_object"), "better": _c.get("better_id"), "action": "none"}
+                    if _c and _c.get("same_object") is False:
+                        _b = str(_c.get("better_id") or "NONE")
+                        if _b in {o["id"] for o in objects} and _b != primary_anchor_id:
+                            _rec["action"] = "swap"; primary_anchor_id = _b
+                        elif _b == "NONE" and getattr(self, "n_gconfirm_reject", 0) < 2:
+                            self.n_gconfirm_reject = getattr(self, "n_gconfirm_reject", 0) + 1
+                            _rec["action"] = "reject"
+                            self.fx_info.setdefault("gconfirm", []).append(_rec)
+                            self.blackboard.global_history += f"Step {step_num}: {primary_anchor_id} is not the described object ({_c.get('reasoning', '')[:150]})\n"
+                            return self._explore_step(frontiers, objects, finalize_step, "Grounding check: the described object has no tag yet. Exploring.")
+                    self.fx_info.setdefault("gconfirm", []).append(_rec)
                 # Lock the anchor once found
                 self.locked_anchor_id = primary_anchor_id
                 self.locked_anchor_pos = self.sg_sim.get_position_from_id(self.locked_anchor_id)
@@ -740,7 +756,9 @@ class MultiAgentMSPPlanner:
             _rec = {"step": step_num, "front_w": FX.front_world(spatial_out), "applied": False}
             try:
                 from src.multi_agent.orient import front_world as _oa_front
-                _o = _oa_front(self.blackboard.current_image_path, anchor_pos, agent_pos_hab, agent_yaw_rad)
+                # the single current view (640x480, the pose of agent_yaw_rad), not the 3-view composite current_image_path
+                _single = os.path.join(os.path.dirname(self.blackboard.current_image_path or ""), "current_img.png")
+                _o = _oa_front(_single if os.path.exists(_single) else self.blackboard.current_image_path, anchor_pos, agent_pos_hab, agent_yaw_rad)
             except Exception as _e:
                 _o = None
                 click.secho(f"[orient] {_e!r}", fg="red")

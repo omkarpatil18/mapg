@@ -120,6 +120,7 @@ class ClaudeGroundingAgent:
                 
             parsed = loads_lenient(text)
             blackboard.append_event("Grounding(Claude)", "MatchObjects", parsed, "PASS")
+            self.last_tags = (marked_path, list(marked_ids))   # for confirm() (MAPG_FIXES=gconfirm)
             return parsed
         except Exception as e:
             if _retry and isinstance(e, json.JSONDecodeError):   # one re-ask on an unparseable reply
@@ -127,3 +128,39 @@ class ClaudeGroundingAgent:
             error_msg = f"Visual grounding failed (Claude): {e}"
             blackboard.append_event("Grounding(Claude)", "Error", error_msg, "FAIL")
             return {"error": error_msg, "needs_exploration": True}
+
+
+CONFIRM_SYS = """You check one object match made by a robot. Output exactly ONE JSON object and nothing else:
+{"reasoning": "short", "same_object": true or false, "better_id": "object_N or NONE"}"""
+
+
+def confirm(agent, blackboard, anchor: Dict[str, Any], chosen_id: str) -> Dict[str, Any]:
+    """MAPG_FIXES=gconfirm: a second, narrow look at the id-tagged view. The robot matched the anchor description to
+    chosen_id; is that tag on the described object? If not, name the tag that is, or NONE when the described object has
+    no tag (not mapped yet). Returns {} when there is nothing to check (no tagged view, or chosen_id is not tagged)."""
+    marked_path, ids = getattr(agent, "last_tags", (None, []))
+    if not marked_path or chosen_id not in ids or not os.path.exists(marked_path):
+        return {}
+    desc = " ".join(x for x in [str(anchor.get("modifiers", "")).strip(), str(anchor.get("label", "")).strip()] if x)
+    prompt = (f"Query: {blackboard.question}\nObject described: {desc}\n"
+              f"The robot matched it to tag {chosen_id.replace('object_', '')} ({chosen_id}).\n"
+              "The image is the robot's current view; each mapped object in view has a yellow tag with its id number at its "
+              "mapped centre (a robot overlay, not part of the scene). Tags in view: "
+              + ", ".join(i.replace("object_", "") for i in ids) + ".\n"
+              "Is the tagged object the one the query describes, including its description? If not, give the id of the tag "
+              "that is on the described object in 'better_id', or NONE if the described object carries no tag.")
+    content = [{"type": "text", "text": prompt},
+               {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encode_image(marked_path)}}]
+    try:
+        r = agent.client.messages.create(model=agent.model_name, max_tokens=1024, system=CONFIRM_SYS,
+                                         messages=[{"role": "user", "content": content}])
+        t = r.content[0].text.strip()
+        if "```" in t:
+            t = t.split("```json")[-1] if "```json" in t else t.split("```")[1]
+            t = t.split("```")[0]
+        out = loads_lenient(t)
+        blackboard.append_event("Grounding(Claude)", "Confirm", out, "PASS")
+        return out if isinstance(out, dict) else {}
+    except Exception as e:
+        blackboard.append_event("Grounding(Claude)", "ConfirmError", str(e)[:200], "ERROR")
+        return {}

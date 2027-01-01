@@ -171,7 +171,7 @@ COMP_GATE_DEG = float(os.environ.get("MAPG_COMP_GATE_DEG", "180"))   # companion
 ORIENT_DEG = float(os.environ.get("MAPG_ORIENT_DEG", "45"))      # orient: take Orient Anything's front when the VLM's differs by more
 AXIS_DEG = float(os.environ.get("MAPG_AXIS_DEG", "45"))           # snap the front to the nearest wall axis within this window
 AXIS_MIN_R = float(os.environ.get("MAPG_AXIS_MIN_R", "0.05"))     # ... unless the local map has no dominant orientation (R ~ 0 for random edges)
-SOLO = {"axis", "mark", "companion", "orient"}                              # fixes that act inside one step, without the fixes planner loop
+SOLO = {"axis", "mark", "companion", "orient", "gconfirm"}                              # fixes that act inside one step, without the fixes planner loop
 
 
 def snap_to_axis(front_w: float, axis_w: float) -> float:
